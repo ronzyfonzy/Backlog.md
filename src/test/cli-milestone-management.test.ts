@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdir, rm } from "node:fs/promises";
+import { join } from "node:path";
 import { $ } from "bun";
 import { MilestoneHandlers } from "../core/milestones.ts";
 import { Core } from "../index.ts";
@@ -102,6 +103,25 @@ describe("CLI milestone management", () => {
 
 		const milestones = await core.filesystem.listMilestones();
 		expect(milestones[0]?.title).toBe("Release Prime");
+	});
+
+	it("replaces only the description section when a rename sets a description", async () => {
+		const core = new Core(TEST_DIR);
+		const handlers = new MilestoneHandlers(core);
+		await handlers.addMilestone({ name: "Release 1.0" });
+		const sourcePath = join(core.filesystem.milestonesDir, "m-0 - release-1.0.md");
+		await Bun.write(sourcePath, `${(await Bun.file(sourcePath).text()).trimEnd()}\n\n## Notes\n\nKeep these notes\n`);
+
+		const update = await handlers.renameMilestone({
+			from: "m-0",
+			to: "Release 1.0",
+			description: "Public launch scope",
+		});
+
+		expect(update.message).toContain("Updated milestone description.");
+		expect(await Bun.file(sourcePath).text()).toContain(
+			"## Description\n\nPublic launch scope\n\n## Notes\n\nKeep these notes",
+		);
 	});
 
 	it("supports disabling task updates during milestone rename", async () => {

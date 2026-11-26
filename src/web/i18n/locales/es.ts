@@ -456,6 +456,8 @@ export const es = {
 
 	"milestones.newMilestone": "Nuevo hito",
 	"milestones.editMilestone": "Editar hito",
+	"milestones.details": "Detalles",
+	"milestones.detailsOf": "Detalles de {name}",
 	"milestones.removeMilestone": "Eliminar hito",
 	"milestones.removing": "Eliminando...",
 	"milestones.nameLabel": "Nombre",

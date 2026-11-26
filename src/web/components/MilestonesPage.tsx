@@ -5,6 +5,7 @@ import { createTaskSearchIndex } from "../../utils/task-search";
 import { isTerminalStatus } from "../../utils/terminal-status.ts";
 import { useBrowserAccess } from "../contexts/BrowserAccessContext";
 import { useI18n } from "../contexts/I18nContext";
+import { useTheme } from "../contexts/ThemeContext";
 import { APP_PAGES, localizedAppPage } from "../lib/app-pages";
 import {
 	buildMilestoneBuckets,
@@ -15,6 +16,7 @@ import {
 	summarizeMilestoneTasks,
 } from "../utils/milestones";
 import ActionsMenu from "./ActionsMenu";
+import MermaidMarkdown from "./MermaidMarkdown";
 import MilestoneDialog from "./MilestoneDialog";
 import MilestoneProgress from "./MilestoneProgress";
 import MilestoneTaskRow, { MilestoneRowNote, type MilestoneTaskDrag } from "./MilestoneTaskRow";
@@ -32,6 +34,12 @@ type RemoveTaskHandling = "clear" | "reassign";
 
 /** The dialog that is open: the one that creates a milestone, or the one that edits a milestone. */
 type MilestoneDialogState = { mode: "new" } | { mode: "edit"; bucket: MilestoneBucket };
+
+// A milestone created without a description stores "Milestone: <title>", which only repeats its name.
+const ownDescription = (milestone: Milestone | undefined): string => {
+	const description = milestone?.description.trim() ?? "";
+	return description === `Milestone: ${milestone?.title}` ? "" : description;
+};
 
 interface MilestonesPageProps {
 	tasks: Task[];
@@ -93,6 +101,8 @@ export default function MilestonesPage({
 	const [archivedBusyId, setArchivedBusyId] = useState<string | null>(null);
 
 	const [milestoneDialog, setMilestoneDialog] = useState<MilestoneDialogState | null>(null);
+	const [viewingBucket, setViewingBucket] = useState<MilestoneBucket | null>(null);
+	const { theme } = useTheme();
 
 	const [removingBucket, setRemovingBucket] = useState<MilestoneBucket | null>(null);
 	const [removeTaskHandling, setRemoveTaskHandling] = useState<RemoveTaskHandling>("clear");
@@ -257,10 +267,15 @@ export default function MilestonesPage({
 		await onRefreshData?.();
 	};
 
-	const updateMilestone = async (bucket: MilestoneBucket, name: string, dueDate: string) => {
+	const updateMilestone = async (bucket: MilestoneBucket, name: string, dueDate: string, description: string) => {
 		if (!bucket.milestone) return;
-		// Saving the name and due date the milestone already has changes nothing, so it sends nothing.
-		if (name === bucket.label && dueDate === (milestoneOf(bucket)?.dueDate ?? "")) {
+		const milestone = milestoneOf(bucket);
+		// Saving the name, due date and description the milestone already has changes nothing, so it sends nothing.
+		if (
+			name === bucket.label &&
+			dueDate === (milestone?.dueDate ?? "") &&
+			description === (milestone?.description ?? "")
+		) {
 			setMilestoneDialog(null);
 			return;
 		}
@@ -268,7 +283,7 @@ export default function MilestonesPage({
 		const duplicate = findMilestoneAliasConflict(name, milestoneEntities, bucket.milestone);
 		if (duplicate) throw new Error(t("milestones.alreadyExists", { title: duplicate.title }));
 
-		await apiClient.updateMilestone(bucket.milestone, name, dueDate || null);
+		await apiClient.updateMilestone(bucket.milestone, name, dueDate || null, description);
 		setMilestoneDialog(null);
 		showSuccess(
 			bucket.label === name
@@ -408,6 +423,14 @@ export default function MilestonesPage({
 				}
 				actions={
 					<>
+						<button
+							type="button"
+							aria-label={t("milestones.detailsOf", { name: bucket.label })}
+							onClick={() => setViewingBucket(bucket)}
+							className={QUIET_CONTROL}
+						>
+							{t("milestones.details")}
+						</button>
 						<Link to={listAddress} className={QUIET_CONTROL}>
 							<TaskLayoutIcon layout="list" />
 							{t("tasks.list")}
@@ -500,6 +523,7 @@ export default function MilestonesPage({
 	const noMilestones = !isSearchActive && milestoneCount === 0 && archivedMilestones.length === 0;
 	const canReassignRemovedMilestone = removeReassignOptions.length > 0;
 	const editedBucket = milestoneDialog?.mode === "edit" ? milestoneDialog.bucket : undefined;
+	const viewingMilestone = viewingBucket ? milestoneOf(viewingBucket) : undefined;
 	const milestonesTitle = localizedAppPage(APP_PAGES.milestones, t).label;
 
 	return (
@@ -604,12 +628,56 @@ export default function MilestonesPage({
 
 			{milestoneDialog && (
 				<MilestoneDialog
-					milestone={editedBucket && { name: editedBucket.label, dueDate: milestoneOf(editedBucket)?.dueDate ?? "" }}
+					milestone={
+						editedBucket && {
+							name: editedBucket.label,
+							dueDate: milestoneOf(editedBucket)?.dueDate ?? "",
+							description: milestoneOf(editedBucket)?.description ?? "",
+						}
+					}
 					onClose={() => setMilestoneDialog(null)}
-					onSave={(name, dueDate) =>
-						editedBucket ? updateMilestone(editedBucket, name, dueDate) : createMilestone(name, dueDate)
+					onSave={(name, dueDate, description) =>
+						editedBucket ? updateMilestone(editedBucket, name, dueDate, description) : createMilestone(name, dueDate)
 					}
 				/>
+			)}
+
+			{viewingBucket && (
+				<Modal
+					isOpen
+					onClose={() => setViewingBucket(null)}
+					title={viewingBucket.label}
+					maxWidthClass="max-w-3xl"
+					actions={
+						activeCapabilities.canEdit ? (
+							<button
+								type="button"
+								onClick={() => {
+									setViewingBucket(null);
+									setMilestoneDialog({ mode: "edit", bucket: viewingBucket });
+								}}
+								className={SECONDARY_BUTTON}
+							>
+								{t("common.edit")}
+							</button>
+						) : undefined
+					}
+				>
+					<div className="space-y-4">
+						{viewingMilestone?.dueDate && (
+							<p className="text-sm text-ink-2">
+								{t("common.duePrefix")} <StoredDate value={viewingMilestone.dueDate} dateFormat={dateFormat} />
+							</p>
+						)}
+						{ownDescription(viewingMilestone) ? (
+							<div className="task-markdown" data-color-mode={theme}>
+								<MermaidMarkdown source={ownDescription(viewingMilestone)} theme={theme} />
+							</div>
+						) : (
+							<p className="text-sm text-ink-2">{t("taskDetails.noDescription")}</p>
+						)}
+					</div>
+				</Modal>
 			)}
 
 			<Modal isOpen={canWrite && removingBucket !== null} onClose={closeRemoveModal} title={t("milestones.removeMilestone")} maxWidthClass="max-w-md">

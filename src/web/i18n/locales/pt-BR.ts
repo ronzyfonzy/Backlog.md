@@ -456,6 +456,8 @@ export const ptBR = {
 
 	"milestones.newMilestone": "Novo marco",
 	"milestones.editMilestone": "Editar marco",
+	"milestones.details": "Detalhes",
+	"milestones.detailsOf": "Detalhes de {name}",
 	"milestones.removeMilestone": "Remover marco",
 	"milestones.removing": "Removendo...",
 	"milestones.nameLabel": "Nome",

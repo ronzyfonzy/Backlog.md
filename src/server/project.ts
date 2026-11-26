@@ -1070,6 +1070,9 @@ export class BrowserProject {
 			const updateTasks = typeof body.updateTasks === "boolean" ? body.updateTasks : true;
 			const dueDate = parseDueDatePayload(body.dueDate, true);
 			if (!dueDate.ok) return Response.json({ error: dueDate.error }, { status: 400 });
+			if (body.description !== undefined && typeof body.description !== "string") {
+				return Response.json({ error: "Milestone description must be a string" }, { status: 400 });
+			}
 
 			if (!title) {
 				return Response.json({ error: "Milestone title is required" }, { status: 400 });
@@ -1080,6 +1083,7 @@ export class BrowserProject {
 				to: title,
 				updateTasks,
 				dueDate: "dueDate" in body ? (dueDate.value ?? null) : undefined,
+				description: body.description,
 			});
 			this.broadcastDataUpdated("milestones");
 			return Response.json({

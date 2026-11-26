@@ -453,6 +453,8 @@ export const zhCN = {
 
 	"milestones.newMilestone": "新建里程碑",
 	"milestones.editMilestone": "编辑里程碑",
+	"milestones.details": "详情",
+	"milestones.detailsOf": "{name} 详情",
 	"milestones.removeMilestone": "删除里程碑",
 	"milestones.removing": "删除中...",
 	"milestones.nameLabel": "名称",

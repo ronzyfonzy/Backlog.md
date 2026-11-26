@@ -66,6 +66,7 @@ export type MilestoneRenameArgs = {
 	to: string;
 	updateTasks?: boolean;
 	dueDate?: string | null;
+	description?: string;
 };
 
 export type MilestoneRemoveArgs = {
@@ -188,6 +189,7 @@ export class MilestoneHandlers {
 	private async rollbackRenamedMilestone(
 		sourceMilestone: Milestone,
 		previousMilestones: Map<string, string | undefined>,
+		descriptionChanged: boolean,
 	): Promise<string> {
 		const rollbackTaskFailures = await this.rollbackTaskMilestones(previousMilestones);
 		const rollbackRenameResult = await this.core.renameMilestone(
@@ -195,6 +197,7 @@ export class MilestoneHandlers {
 			sourceMilestone.title,
 			false,
 			sourceMilestone.dueDate ?? null,
+			descriptionChanged ? sourceMilestone.description : undefined,
 		);
 		const details: string[] = [];
 		if (!rollbackRenameResult.success) {
@@ -298,7 +301,10 @@ export class MilestoneHandlers {
 
 		const titleChanged = toName !== sourceMilestone.title.trim();
 		const dueDateChanged = requestedDueDate !== sourceMilestone.dueDate;
-		if (!titleChanged && !dueDateChanged) {
+		const requestedDescription = args.description?.trim();
+		const descriptionChanged =
+			requestedDescription !== undefined && requestedDescription !== sourceMilestone.description;
+		if (!titleChanged && !dueDateChanged && !descriptionChanged) {
 			return {
 				milestone: sourceMilestone,
 				previousTitle: sourceMilestone.title,
@@ -328,7 +334,13 @@ export class MilestoneHandlers {
 		const tasks = shouldUpdateTasks ? await this.listLocalTasks() : [];
 		const matches = shouldUpdateTasks ? tasks.filter((task) => matchKeys.has(milestoneKey(task.milestone ?? ""))) : [];
 
-		const renameResult = await this.core.renameMilestone(sourceMilestone.id, toName, false, args.dueDate);
+		const renameResult = await this.core.renameMilestone(
+			sourceMilestone.id,
+			toName,
+			false,
+			args.dueDate,
+			descriptionChanged ? requestedDescription : undefined,
+		);
 		if (!renameResult.success || !renameResult.milestone) {
 			throw new MilestoneOperationError(`Failed to rename milestone "${sourceMilestone.title}".`, "INTERNAL_ERROR");
 		}
@@ -345,7 +357,11 @@ export class MilestoneHandlers {
 				updatedTaskFilePaths = updateResult.updatedTaskFilePaths;
 				previousMilestones = updateResult.previousMilestones;
 			} catch {
-				const detailSuffix = await this.rollbackRenamedMilestone(sourceMilestone, previousMilestones);
+				const detailSuffix = await this.rollbackRenamedMilestone(
+					sourceMilestone,
+					previousMilestones,
+					descriptionChanged,
+				);
 				throw new MilestoneOperationError(
 					`Failed to update task milestones after renaming "${sourceMilestone.title}"${detailSuffix}.`,
 					"INTERNAL_ERROR",
@@ -361,7 +377,7 @@ export class MilestoneHandlers {
 				taskFilePaths: updatedTaskFilePaths,
 			});
 		} catch {
-			const detailSuffix = await this.rollbackRenamedMilestone(sourceMilestone, previousMilestones);
+			const detailSuffix = await this.rollbackRenamedMilestone(sourceMilestone, previousMilestones, descriptionChanged);
 			throw new MilestoneOperationError(
 				`Failed while finalizing milestone rename "${sourceMilestone.title}"${detailSuffix}.`,
 				"INTERNAL_ERROR",
@@ -380,6 +396,9 @@ export class MilestoneHandlers {
 					? `Due: ${formatUtcDateForDisplay(renamedMilestone.dueDate)}`
 					: "Cleared milestone due date.",
 			);
+		}
+		if (descriptionChanged) {
+			summaryLines.push("Updated milestone description.");
 		}
 		if (shouldUpdateTasks) {
 			summaryLines.push(

@@ -456,6 +456,8 @@ export const ja = {
 
 	"milestones.newMilestone": "新規マイルストーン",
 	"milestones.editMilestone": "マイルストーンを編集",
+	"milestones.details": "詳細",
+	"milestones.detailsOf": "{name} の詳細",
 	"milestones.removeMilestone": "マイルストーンを削除",
 	"milestones.removing": "削除中...",
 	"milestones.nameLabel": "名前",

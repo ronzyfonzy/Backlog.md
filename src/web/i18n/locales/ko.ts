@@ -455,6 +455,8 @@ export const ko = {
 
 	"milestones.newMilestone": "새 마일스톤",
 	"milestones.editMilestone": "마일스톤 편집",
+	"milestones.details": "세부 정보",
+	"milestones.detailsOf": "{name} 세부 정보",
 	"milestones.removeMilestone": "마일스톤 삭제",
 	"milestones.removing": "삭제 중...",
 	"milestones.nameLabel": "이름",
