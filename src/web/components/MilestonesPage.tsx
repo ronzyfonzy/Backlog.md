@@ -102,6 +102,9 @@ export default function MilestonesPage({
 
 	const [milestoneDialog, setMilestoneDialog] = useState<MilestoneDialogState | null>(null);
 	const [viewingBucket, setViewingBucket] = useState<MilestoneBucket | null>(null);
+	// The details dialog's description while a checkbox click in it is saving, so the box shows its new state at once.
+	const [savingDescription, setSavingDescription] = useState<string | null>(null);
+	const [descriptionError, setDescriptionError] = useState<string | null>(null);
 	const { theme } = useTheme();
 
 	const [removingBucket, setRemovingBucket] = useState<MilestoneBucket | null>(null);
@@ -293,6 +296,26 @@ export default function MilestonesPage({
 		await onRefreshData?.();
 	};
 
+	const showDetails = (bucket: MilestoneBucket | null) => {
+		setViewingBucket(bucket);
+		setDescriptionError(null);
+	};
+
+	const saveDescriptionCheckbox = async (milestone: Milestone, description: string) => {
+		// One save at a time: a second click would be computed from a description the server has not stored yet.
+		if (savingDescription !== null) return;
+		setSavingDescription(description);
+		setDescriptionError(null);
+		try {
+			await apiClient.updateMilestone(milestone.id, milestone.title, undefined, description);
+			await onRefreshData?.();
+		} catch (err) {
+			setDescriptionError(err instanceof Error ? err.message : "Failed to update milestone.");
+		} finally {
+			setSavingDescription(null);
+		}
+	};
+
 	const handleArchiveMilestone = async (bucket: MilestoneBucket) => {
 		if (!bucket.milestone) return;
 
@@ -426,7 +449,7 @@ export default function MilestonesPage({
 						<button
 							type="button"
 							aria-label={t("milestones.detailsOf", { name: bucket.label })}
-							onClick={() => setViewingBucket(bucket)}
+							onClick={() => showDetails(bucket)}
 							className={QUIET_CONTROL}
 						>
 							{t("milestones.details")}
@@ -645,7 +668,7 @@ export default function MilestonesPage({
 			{viewingBucket && (
 				<Modal
 					isOpen
-					onClose={() => setViewingBucket(null)}
+					onClose={() => showDetails(null)}
 					title={viewingBucket.label}
 					maxWidthClass="max-w-3xl"
 					actions={
@@ -653,7 +676,7 @@ export default function MilestonesPage({
 							<button
 								type="button"
 								onClick={() => {
-									setViewingBucket(null);
+									showDetails(null);
 									setMilestoneDialog({ mode: "edit", bucket: viewingBucket });
 								}}
 								className={SECONDARY_BUTTON}
@@ -669,13 +692,22 @@ export default function MilestonesPage({
 								{t("common.duePrefix")} <StoredDate value={viewingMilestone.dueDate} dateFormat={dateFormat} />
 							</p>
 						)}
-						{ownDescription(viewingMilestone) ? (
+						{(savingDescription ?? ownDescription(viewingMilestone)) ? (
 							<div className="task-markdown" data-color-mode={theme}>
-								<MermaidMarkdown source={ownDescription(viewingMilestone)} theme={theme} />
+								<MermaidMarkdown
+									source={savingDescription ?? ownDescription(viewingMilestone)}
+									theme={theme}
+									onSourceChange={
+										canWrite && viewingMilestone
+											? (next) => void saveDescriptionCheckbox(viewingMilestone, next)
+											: undefined
+									}
+								/>
 							</div>
 						) : (
 							<p className="text-sm text-ink-2">{t("taskDetails.noDescription")}</p>
 						)}
+						{descriptionError && <p className="text-xs text-blocked">{descriptionError}</p>}
 					</div>
 				</Modal>
 			)}
