@@ -9,6 +9,7 @@ import type {
 	Task,
 } from "../types/index.ts";
 import { documentKey } from "../utils/document-id.ts";
+import { matchesLabelFilter } from "../utils/label-filter.ts";
 import { createReadinessGraph } from "../utils/readiness.ts";
 import {
 	buildTaskSearchFields,
@@ -16,7 +17,7 @@ import {
 	TASK_SEARCH_FUSE_OPTIONS,
 	type TaskSearchFields,
 } from "../utils/task-search.ts";
-import type { ContentStore, ContentStoreEvent } from "./content-store.ts";
+import type { ContentStore, ContentStoreEvent, TaskCorpusSnapshot } from "./content-store.ts";
 import { taskCorpusFromSnapshot, toTaskListItem } from "./task-detail.ts";
 
 /**
@@ -29,26 +30,11 @@ const EMPTY_TASK_SEARCH_FIELDS: Omit<TaskSearchFields, "title" | "bodyText" | "i
 	modifiedFiles: [],
 };
 
-interface BaseSearchEntity extends TaskSearchFields {
-	readonly type: SearchResultType;
-}
-
-interface TaskSearchEntity extends BaseSearchEntity {
-	readonly type: "task";
-	readonly task: Task;
-}
-
-interface DocumentSearchEntity extends BaseSearchEntity {
-	readonly type: "document";
-	readonly document: Document;
-}
-
-interface DecisionSearchEntity extends BaseSearchEntity {
-	readonly type: "decision";
-	readonly decision: Decision;
-}
-
-type SearchEntity = TaskSearchEntity | DocumentSearchEntity | DecisionSearchEntity;
+/** A record with its type. search() returns these fields and adds the score and the matches. */
+type SearchEntity =
+	| { readonly type: "task"; readonly task: Task }
+	| { readonly type: "document"; readonly document: Document }
+	| { readonly type: "decision"; readonly decision: Decision };
 
 interface SearchContent {
 	tasks: readonly Task[];
@@ -56,45 +42,46 @@ interface SearchContent {
 	decisions: readonly Decision[];
 }
 
-type SearchHit = Pick<FuseResult<SearchEntity>, "item" | "score" | "matches">;
+type SearchHit = Pick<FuseResult<{ entity: SearchEntity }>, "item" | "score" | "matches">;
 
+/** Build the fields a text query is compared with. This reads the whole body of the record. */
+function buildSearchFields(entity: SearchEntity): TaskSearchFields {
+	if (entity.type === "task") return buildTaskSearchFields(entity.task);
+
+	if (entity.type === "document") {
+		const { document } = entity;
+		return {
+			...EMPTY_TASK_SEARCH_FIELDS,
+			id: documentKey(document),
+			title: document.title,
+			bodyText: [document.rawContent ?? "", ...(document.labels ?? [])].filter(Boolean).join("\n\n"),
+		};
+	}
+
+	const { decision } = entity;
+	return {
+		...EMPTY_TASK_SEARCH_FIELDS,
+		id: decision.id,
+		title: decision.title,
+		bodyText: decision.rawContent ?? "",
+	};
+}
+
+/**
+ * Searches tasks, documents and decisions by text, type and filters. Core.searchRecords creates an
+ * index for every page load and refresh of the browser, and these requests have no search text.
+ * So the constructor only keeps the records, and the first text query reads their bodies.
+ */
 export class SearchIndex {
 	private readonly entities: SearchEntity[];
-	private readonly fuse: Fuse<SearchEntity>;
+	private fuse?: Fuse<TaskSearchFields & { entity: SearchEntity }>;
 
 	constructor({ tasks, documents, decisions }: SearchContent) {
 		this.entities = [
-			...tasks.map(
-				(task): TaskSearchEntity => ({
-					...buildTaskSearchFields(task),
-					type: "task",
-					task,
-				}),
-			),
-			...documents.map(
-				(document): DocumentSearchEntity => ({
-					...EMPTY_TASK_SEARCH_FIELDS,
-					id: documentKey(document),
-					type: "document",
-					title: document.title,
-					bodyText: document.rawContent ?? "",
-					document,
-				}),
-			),
-			...decisions.map(
-				(decision): DecisionSearchEntity => ({
-					...EMPTY_TASK_SEARCH_FIELDS,
-					id: decision.id,
-					type: "decision",
-					title: decision.title,
-					bodyText: decision.rawContent ?? "",
-					decision,
-				}),
-			),
+			...tasks.map((task): SearchEntity => ({ type: "task", task })),
+			...documents.map((document): SearchEntity => ({ type: "document", document })),
+			...decisions.map((decision): SearchEntity => ({ type: "decision", decision })),
 		];
-
-		// Use the shared task-search weights and return match ranges for the browser.
-		this.fuse = new Fuse(this.entities, { ...TASK_SEARCH_FUSE_OPTIONS, includeMatches: true });
 	}
 
 	search({ query = "", limit, types, filters }: SearchOptions = {}): SearchResult[] {
@@ -102,14 +89,26 @@ export class SearchIndex {
 			types && types.length > 0 ? types : ["task", "document", "decision"],
 		);
 		const matchesTaskFilters = createTaskFilterMatcher(filters ?? {});
+		const filterLabels = Array.isArray(filters?.labels)
+			? filters.labels
+			: typeof filters?.labels === "string"
+				? [filters.labels]
+				: [];
 		const results: SearchResult[] = [];
 
 		for (const hit of this.getHits(query.trim())) {
-			const entity = hit.item;
+			const { entity } = hit.item;
 			if (!allowedTypes.has(entity.type)) continue;
 			if (entity.type === "task" && !matchesTaskFilters(entity.task)) continue;
+			if (
+				entity.type === "document" &&
+				filterLabels.length > 0 &&
+				!matchesLabelFilter(entity.document.labels, filterLabels, filters?.labelMatch ?? "any")
+			) {
+				continue;
+			}
 
-			results.push(this.mapEntityToResult(entity, hit));
+			results.push({ ...entity, score: hit.score ?? null, matches: this.mapMatches(hit.matches) });
 			if (limit && results.length >= limit) break;
 		}
 
@@ -118,42 +117,17 @@ export class SearchIndex {
 
 	private *getHits(query: string): Iterable<SearchHit> {
 		if (query) {
+			// Use the shared task-search weights and return match ranges for the browser.
+			this.fuse ??= new Fuse(
+				this.entities.map((entity) => ({ ...buildSearchFields(entity), entity })),
+				{ ...TASK_SEARCH_FUSE_OPTIONS, includeMatches: true },
+			);
 			yield* this.fuse.search(query);
 			return;
 		}
-		for (const item of this.entities) {
-			yield { item };
+		for (const entity of this.entities) {
+			yield { item: { entity } };
 		}
-	}
-
-	private mapEntityToResult(entity: SearchEntity, result: SearchHit): SearchResult {
-		const score = result.score ?? null;
-		const matches = this.mapMatches(result.matches);
-
-		if (entity.type === "task") {
-			return {
-				type: "task",
-				score,
-				task: entity.task,
-				matches,
-			};
-		}
-
-		if (entity.type === "document") {
-			return {
-				type: "document",
-				score,
-				document: entity.document,
-				matches,
-			};
-		}
-
-		return {
-			type: "decision",
-			score,
-			decision: entity.decision,
-			matches,
-		};
 	}
 
 	private mapMatches(matches?: readonly FuseResultMatch[]): SearchMatch[] | undefined {
@@ -169,8 +143,16 @@ export class SearchIndex {
 	}
 }
 
+export function withSearchReadiness(results: SearchResult[], snapshot: TaskCorpusSnapshot): SearchResult[] {
+	const graph = createReadinessGraph(taskCorpusFromSnapshot(snapshot));
+	return results.map((result) =>
+		result.type === "task" ? { ...result, task: toTaskListItem(result.task, graph) } : result,
+	);
+}
+
 export class SearchService {
-	private index: SearchIndex | null = null;
+	private index?: SearchIndex;
+	private content?: SearchContent;
 	private initializing: Promise<void> | null = null;
 	private unsubscribe?: () => void;
 	private version = 0;
@@ -178,7 +160,7 @@ export class SearchService {
 	constructor(private readonly store: ContentStore) {}
 
 	async ensureInitialized(): Promise<void> {
-		if (this.index) return;
+		if (this.content) return;
 
 		this.initializing ??= this.initialize().finally(() => {
 			this.initializing = null;
@@ -189,34 +171,34 @@ export class SearchService {
 	dispose(): void {
 		this.unsubscribe?.();
 		this.unsubscribe = undefined;
-		this.index = null;
+		this.index = undefined;
+		this.content = undefined;
 		this.initializing = null;
 	}
 
 	search(options: SearchOptions & { includeReadiness?: boolean } = {}): SearchResult[] {
-		if (!this.index) {
+		if (!this.content) {
 			throw new Error("SearchService not initialized. Call ensureInitialized() first.");
 		}
+		this.index ??= new SearchIndex(this.content);
 		const results = this.index.search(options);
 		if (!options.includeReadiness) return results;
 
 		// The Tasks page needs the verdict for each row. Its search and the dependency graph read
 		// the same store snapshot, including archived dependencies and ambiguous IDs.
-		const graph = createReadinessGraph(taskCorpusFromSnapshot(this.store.getTaskCorpusSnapshot()));
-		return results.map((result) =>
-			result.type === "task" ? { ...result, task: toTaskListItem(result.task, graph) } : result,
-		);
+		return withSearchReadiness(results, this.store.getTaskCorpusSnapshot());
 	}
 
 	private async initialize(): Promise<void> {
 		const snapshot = await this.store.ensureInitialized();
 		this.unsubscribe ??= this.store.subscribe((event) => this.handleStoreEvent(event));
-		this.index ??= new SearchIndex(snapshot);
+		this.content ??= snapshot;
 	}
 
 	private handleStoreEvent({ snapshot, version }: ContentStoreEvent): void {
 		if (version <= this.version) return;
 		this.version = version;
-		this.index = new SearchIndex(snapshot);
+		this.content = snapshot;
+		this.index = undefined;
 	}
 }

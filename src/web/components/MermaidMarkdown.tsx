@@ -1,15 +1,20 @@
 import type { fromMarkdown } from "mdast-util-from-markdown";
-import { toString as markdownText } from "mdast-util-to-string";
 import { type ComponentProps, type MouseEvent, useEffect, useMemo, useRef } from "react";
-import MDEditor from "@uiw/react-md-editor";
+import { Link, useHref } from "react-router-dom";
+import MarkdownPreview from "@uiw/react-markdown-preview";
+import { repeatedDocumentTitle } from "../../markdown/document-title.ts";
 import { useBrowserAccess } from "../contexts/BrowserAccessContext";
-import { useTaskIdIndex } from "../contexts/TaskIdIndexContext";
+import { useRecordLinkIndices, useTaskIdIndex } from "../contexts/TaskIdIndexContext";
+import { useWorkspace } from "../contexts/WorkspaceContext";
 import { pageLabelOf } from "../lib/app-pages";
+import type { PanelRecordKind } from "../lib/record-panel";
+import { taskPageHref } from "../lib/task-links";
 import { projectPageBase } from "../lib/workspace";
 import { markTaskListSourceOffsets, toggleTaskListItem } from "../utils/markdown-task-list";
 import { renderMermaidIn } from "../utils/mermaid";
 import { createTaskIdLinkPlugin, resolveTaskReference } from "../utils/task-id-links";
-import { literalHtml, markReadingHeadings } from "../utils/reading-markdown";
+import { literalHtml, markReadingHeadings, sourceOffset, withoutProseComments } from "../utils/reading-markdown";
+import { useRecordPanelLink } from "./RecordProjects";
 import TaskLink from "./TaskLink";
 
 interface Props {
@@ -46,20 +51,19 @@ function treatHtmlAsText(this: { data(): object }): void {
 // The record title is already above the document. Keep the source intact for editing.
 function omitRepeatedHeading(title: string) {
 	return () => (tree: ReturnType<typeof fromMarkdown>) => {
-		const first = tree.children[0];
-		if (first?.type === "heading" && first.depth === 1 && markdownText(first).trim() === title.trim()) {
+		const first = repeatedDocumentTitle(tree, title);
+		if (first) {
 			// The preview's later plugins still need the heading to assign unique anchor IDs.
 			first.data = { ...first.data, hProperties: { ...first.data?.hProperties, "data-record-title": "true" } };
 		}
 	};
 }
 
-function liveLinkUrl(url: string, key: string, projectId?: string): string {
-	if (projectId) {
-		const asset = /^(?:\.?\/)?(assets\/.*)$/.exec(url);
-		if (asset) return `${projectPageBase(projectId)}/${asset[1]}`;
-		if (key === "href" && pageLabelOf(url.split(/[?#]/, 1)[0] ?? "")) return projectPageBase(projectId) + url;
-	}
+function liveLinkUrl(url: string, key: string, projectId?: string, workspaceRecords = false): string {
+	const base = projectId ? projectPageBase(projectId) : workspaceRecords ? "/workspace" : "";
+	const asset = /^(?:\.?\/)?(assets\/.*)$/.exec(url);
+	if (asset) return `${base}/${asset[1]}`;
+	if (base && key === "href" && pageLabelOf(url.split(/[?#]/, 1)[0] ?? "")) return base + url;
 	if (key !== "href" || !url.startsWith("#") || typeof window === "undefined") {
 		return url;
 	}
@@ -68,7 +72,8 @@ function liveLinkUrl(url: string, key: string, projectId?: string): string {
 }
 
 function publishedLinkUrl(url: string, key: string): string {
-	if (url.startsWith("/assets/")) return `.${url}`;
+	const asset = /^(?:\.?\/)?(assets\/.*)$/.exec(url);
+	if (asset) return `./${asset[1]}`;
 	if (key === "href" && /^\/(?:tasks|board|documentation|decisions|milestones|statistics)(?:[/?#]|$)/.test(url)) {
 		return `#${url}`;
 	}
@@ -84,16 +89,58 @@ function openPublishedHeading(event: MouseEvent<HTMLDivElement>) {
 }
 
 /**
- * A link in Markdown. A task ID the text names (see createTaskIdLinkPlugin) becomes a TaskLink, so it opens the task
- * like every other task link and closing the task returns here; any other link stays as written.
+ * A link in Markdown. Recognized task, document, and decision IDs open in the right slide-over panel
+ * with a Back navigation stack on plain click, while keeping real hrefs so Cmd/Ctrl+Click opens a new tab.
  */
-function MarkdownLink({ node: _node, ...props }: ComponentProps<"a"> & { node?: unknown; "data-task-id"?: string }) {
+function MarkdownLink({
+	node: _node,
+	"data-task-id": taskId,
+	"data-record-path": recordPath,
+	"data-record-kind": recordKind,
+	"data-record-id": recordId,
+	"data-record-project": recordProject,
+	...props
+}: ComponentProps<"a"> & {
+	node?: unknown;
+	"data-task-id"?: string;
+	"data-record-path"?: string;
+	"data-record-kind"?: PanelRecordKind;
+	"data-record-id"?: string;
+	"data-record-project"?: string;
+}) {
 	const index = useTaskIdIndex();
-	const taskId = props["data-task-id"];
+	const workspace = useWorkspace();
+	const { projectId, workspaceRecords } = useBrowserAccess();
+	const openPanel = useRecordPanelLink();
+	const routerRoot = useHref("/");
+	// Cross-project links leave the current router. A local panel could open a different record with the same ID.
+	if (recordProject) {
+		return workspace?.canOpenLinkedProject(recordProject) ? <a {...props} /> : <>{props.children}</>;
+	}
 	const task = taskId ? resolveTaskReference(index, taskId) : undefined;
-	if (!task) return <a {...props} />;
-	const { href: _href, ...linkProps } = props;
-	return <TaskLink {...linkProps} task={task} />;
+	if (task) {
+		const { href: _href, ...linkProps } = props;
+		// The workspace's document and decision pages have no task routes: the link loads the task's own page.
+		if (workspaceRecords) return <a {...linkProps} href={taskPageHref(task, projectId, workspaceRecords)} />;
+		return <TaskLink {...linkProps} task={task} />;
+	}
+	if (recordPath) {
+		if (routerRoot === "/" && (projectId || workspaceRecords)) {
+			return <a {...props} />;
+		}
+		const { href: _href, onClick, ...linkProps } = props;
+		return (
+			<Link
+				to={recordPath}
+				{...linkProps}
+				onClick={(event) => {
+					onClick?.(event);
+					if (recordKind && recordId) openPanel(event, recordKind, recordId);
+				}}
+			/>
+		);
+	}
+	return <a {...props} />;
 }
 
 function MarkdownHeading({ node: _node, "data-record-title": repeatedTitle, ...props }: ComponentProps<"h1"> & {
@@ -114,17 +161,19 @@ export default function MermaidMarkdown({
 	onSourceChange,
 }: Props) {
 	const ref = useRef<HTMLDivElement | null>(null);
-	const { canWrite, projectId } = useBrowserAccess();
-	const taskIdIndex = useTaskIdIndex();
+	const { canWrite, projectId, workspaceRecords } = useBrowserAccess();
+	const recordLinkIndices = useRecordLinkIndices();
+	// Combined sections already hid comments before measuring their heading offsets.
+	const preview = useMemo(() => sectionHeadings ? source : withoutProseComments(source), [source, sectionHeadings]);
 	const remarkPlugins = useMemo(() => {
-		const links = createTaskIdLinkPlugin(taskIdIndex);
+		const links = createTaskIdLinkPlugin(recordLinkIndices);
 		return [
 			treatHtmlAsText,
 			...(sectionHeadings ? [markReadingHeadings(sectionHeadings)] : []),
 			...(omitLeadingTitle ? [omitRepeatedHeading(omitLeadingTitle)] : []),
 			links,
 		];
-	}, [omitLeadingTitle, sectionHeadings, taskIdIndex]);
+	}, [omitLeadingTitle, recordLinkIndices, sectionHeadings]);
 	// Read at click time, so the checkbox component below stays the same while the source changes.
 	const latest = useRef({ source, onSourceChange });
 	latest.current = { source, onSourceChange };
@@ -143,7 +192,7 @@ export default function MermaidMarkdown({
 					disabled={false}
 					onChange={(event) => {
 						const { source: current, onSourceChange: save } = latest.current;
-						const next = toggleTaskListItem(current, Number(offset), event.target.checked);
+						const next = toggleTaskListItem(current, sourceOffset(current, Number(offset)), event.target.checked);
 						if (next !== null) save?.(next);
 					}}
 				/>
@@ -168,10 +217,10 @@ export default function MermaidMarkdown({
 
 	return (
 		<div key={theme} ref={ref} className="wmde-markdown" onClick={canWrite ? undefined : openPublishedHeading}>
-			<MDEditor.Markdown
+			<MarkdownPreview
 				key={source}
-				source={source}
-				urlTransform={canWrite ? (url, key) => liveLinkUrl(url, key, projectId) : publishedLinkUrl}
+				source={preview}
+				urlTransform={canWrite ? (url, key) => liveLinkUrl(url, key, projectId, workspaceRecords) : publishedLinkUrl}
 				remarkPlugins={remarkPlugins}
 				rehypePlugins={REHYPE_PLUGINS}
 				components={components}

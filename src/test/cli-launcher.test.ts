@@ -29,10 +29,10 @@ async function createLauncherDir(binaryContent?: string): Promise<string> {
 	return dir;
 }
 
-function runLauncher(dir: string, args: string[] = []) {
+function runLauncher(dir: string, args: string[] = [], nodeArgs: string[] = []) {
 	// The published launcher has a Node shebang. Running it through the Bun test
 	// process can deadlock when a fixture executable exits via a Unix signal.
-	return spawnSync("node", [join(dir, "cli.cjs"), ...args], { encoding: "utf8", timeout: 5000 });
+	return spawnSync("node", [...nodeArgs, join(dir, "cli.cjs"), ...args], { encoding: "utf8", timeout: 5000 });
 }
 
 afterAll(async () => {
@@ -129,31 +129,28 @@ async function startLauncher(dir: string, args: string[]) {
 	};
 }
 
-async function startShutdownOwner(owner: "browser" | "mcp") {
+async function startShutdownOwner(browserOpener: "finished" | "pending" = "finished") {
 	const dir = await createLauncherDir();
 	await createLauncherInstall(dir, (path) => copyFile(process.execPath, path));
 	const core = new Core(dir);
 	await initializeFilesystemTestProject(core, "Launcher shutdown");
 	core.disposeContentStore();
 	core.disposeSearchService();
-	let args = ["mcp", "start"];
-	if (owner === "browser") {
-		const { server, port } = await listenOnEphemeralPort();
-		await closeServer(server);
-		args = ["browser", "--no-open", "--port", String(port)];
-	}
-	// Load the real CLI and server class in the same process. Only stop duration is changed:
-	// the CLI still owns signal registration, its guard, exit status and actual resource cleanup.
-	const module = join(import.meta.dir, "..", owner === "browser" ? "server/index.ts" : "mcp/server.ts");
-	const className = owner === "browser" ? "BacklogServer" : "McpServer";
+	const { server, port } = await listenOnEphemeralPort();
+	await closeServer(server);
+	const args = ["browser", "--no-open", "--port", String(port)];
+	// The real CLI owns signal registration, its guard, exit status and resource cleanup.
+	// A browser opener can keep start() pending even after the server is listening.
+	const module = join(import.meta.dir, "..", "server/index.ts");
 	const fixture = join(dir, "shutdown.ts");
 	await writeFile(
 		fixture,
-		`import { ${className} as Server } from ${JSON.stringify(module)};
+		`import { BacklogServer as Server } from ${JSON.stringify(module)};
 const start = Server.prototype.start;
 Server.prototype.start = async function (...args) {
 	await start.apply(this, args);
 	setImmediate(() => console.log("ready " + process.pid));
+	if (${browserOpener === "pending"}) await new Promise(() => {});
 };
 const stop = Server.prototype.stop;
 Server.prototype.stop = async function () {
@@ -201,6 +198,24 @@ describe.skipIf(isWindows)("launcher signal handling", () => {
 		expect(isRunning(fixture.binaryPid)).toBe(false);
 	});
 
+	it("forwards a signal that arrives at the moment the binary starts", async () => {
+		const dir = await createLauncherDir("#!/bin/sh\nexec sleep 2\n");
+		const preload = join(dir, "signal-at-start.cjs");
+		await writeFile(
+			preload,
+			`const childProcess = require("node:child_process");
+const { spawn } = childProcess;
+childProcess.spawn = (...args) => {
+	const child = spawn(...args);
+	process.kill(process.pid, "SIGTERM");
+	return child;
+};
+`,
+		);
+		const { status, signal } = runLauncher(dir, [], ["--require", preload]);
+		expect({ status, signal }).toEqual({ status: 128 + 15, signal: null });
+	});
+
 	it("waits for the binary on Ctrl+C without delivering SIGINT to it twice", async () => {
 		const fixture = await startSignalFixture(["SIGINT"]);
 		// The terminal sends Ctrl+C to the whole foreground process group.
@@ -223,42 +238,62 @@ describe.skipIf(isWindows)("launcher signal handling", () => {
 		expect(isRunning(fixture.binaryPid)).toBe(false);
 	});
 
-	for (const owner of ["browser", "mcp"] as const) {
-		for (const signal of owner === "browser" ? ["SIGTERM", "SIGQUIT", "SIGINT"] : ["SIGTERM", "SIGHUP", "SIGINT"]) {
-			it(`completes ${owner} cleanup once after group ${signal}`, async () => {
-				const fixture = await startShutdownOwner(owner);
-				process.kill(-(fixture.launcher.pid as number), signal as NodeJS.Signals);
-				if (signal !== "SIGINT") {
-					await waitUntil(
-						() => fixture.output().includes("cleanup started") || fixture.launcher.exitCode !== null,
-						"owner cleanup to start",
-						2000,
-					);
-					// Repeat after cleanup starts as well, so signal coalescing cannot hide a once-handler regression.
-					if (fixture.launcher.exitCode === null) {
-						try {
-							process.kill(-(fixture.launcher.pid as number), signal as NodeJS.Signals);
-						} catch (error) {
-							if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-						}
+	it.skipIf(process.platform !== "darwin")("skips browser startup if launchd already adopted the child", async () => {
+		const dir = await createLauncherDir();
+		await createLauncherInstall(dir, (path) => copyFile(process.execPath, path));
+		const preload = join(dir, "wait-for-launcher.ts");
+		await writeFile(preload, 'console.log("ready " + process.pid); while (process.ppid !== 1) await Bun.sleep(10);');
+		const cli = join(import.meta.dir, "..", "cli.ts");
+		const fixture = await startLauncher(dir, ["--preload", preload, cli, "browser", "--no-open", "--non-interactive"]);
+		fixture.launcher.kill("SIGKILL");
+		await fixture.closed();
+		expect(fixture.output()).toContain("Launcher exited");
+		expect(fixture.output()).not.toContain("browser interface running");
+	});
+
+	it("stops the browser if the launcher dies while the browser opener is still running", async () => {
+		const fixture = await startShutdownOwner("pending");
+		fixture.launcher.kill("SIGKILL");
+		await waitUntil(() => !isRunning(fixture.binaryPid), "browser to exit after launcher loss", 3000);
+		// The browser can exit before the last cleanup message reaches the reader.
+		await fixture.closed();
+		expect(fixture.output()).toContain("cleanup completed");
+	});
+
+	for (const signal of ["SIGTERM", "SIGQUIT", "SIGINT", "SIGHUP"] as const) {
+		it(`completes browser cleanup once after group ${signal}`, async () => {
+			const fixture = await startShutdownOwner();
+			process.kill(-(fixture.launcher.pid as number), signal as NodeJS.Signals);
+			if (signal !== "SIGINT") {
+				await waitUntil(
+					() => fixture.output().includes("cleanup started") || fixture.launcher.exitCode !== null,
+					"owner cleanup to start",
+					2000,
+				);
+				// Repeat after cleanup starts as well, so signal coalescing cannot hide a once-handler regression.
+				if (fixture.launcher.exitCode === null) {
+					try {
+						process.kill(-(fixture.launcher.pid as number), signal as NodeJS.Signals);
+					} catch (error) {
+						if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
 					}
 				}
-				expect(await fixture.closed()).toEqual({ code: 0, signal: null });
-				expect(fixture.output().match(/cleanup started/g)).toHaveLength(1);
-				expect(fixture.output().match(/cleanup completed/g)).toHaveLength(1);
-				expect(isRunning(fixture.binaryPid)).toBe(false);
-			});
-		}
-
-		it(`preserves the second Ctrl+C force exit during ${owner} cleanup`, async () => {
-			const fixture = await startShutdownOwner(owner);
-			process.kill(-(fixture.launcher.pid as number), "SIGINT");
-			await waitUntil(() => fixture.output().includes("cleanup started"), "owner cleanup to start", 2000);
-			process.kill(-(fixture.launcher.pid as number), "SIGINT");
-			expect(await fixture.closed()).toEqual({ code: 130, signal: null });
+			}
+			expect(await fixture.closed()).toEqual({ code: 0, signal: null });
 			expect(fixture.output().match(/cleanup started/g)).toHaveLength(1);
-			expect(fixture.output()).not.toContain("cleanup completed");
+			expect(fixture.output().match(/cleanup completed/g)).toHaveLength(1);
 			expect(isRunning(fixture.binaryPid)).toBe(false);
 		});
 	}
+
+	it("preserves the second Ctrl+C force exit during browser cleanup", async () => {
+		const fixture = await startShutdownOwner();
+		process.kill(-(fixture.launcher.pid as number), "SIGINT");
+		await waitUntil(() => fixture.output().includes("cleanup started"), "owner cleanup to start", 2000);
+		process.kill(-(fixture.launcher.pid as number), "SIGINT");
+		expect(await fixture.closed()).toEqual({ code: 130, signal: null });
+		expect(fixture.output().match(/cleanup started/g)).toHaveLength(1);
+		expect(fixture.output()).not.toContain("cleanup completed");
+		expect(isRunning(fixture.binaryPid)).toBe(false);
+	});
 });

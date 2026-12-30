@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { chmod, mkdir, readdir, realpath, symlink, unlink } from "node:fs/promises";
+import { chmod, mkdir, readdir, rmdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { $ } from "bun";
 import { Core } from "../core/backlog.ts";
 import { serializeDecision, serializeDocument, serializeTask } from "../markdown/serializer.ts";
-import type { Task } from "../types/index.ts";
+import { EntityType, type Task } from "../types/index.ts";
 import { getTestCliPath } from "./test-cli.ts";
 import { createUniqueTestDir, safeCleanup } from "./test-utils.ts";
 
@@ -21,7 +21,7 @@ function makeTask(id: string, title: string): Task {
 		createdDate: "2026-01-01",
 		labels: [],
 		dependencies: [],
-		rawContent: `## Description\n\n${title} content with TASK-1 reference.`,
+		rawContent: `## Description\n\n<!-- SECTION:DESCRIPTION:BEGIN -->\n${title} content with TASK-1 reference.\n<!-- SECTION:DESCRIPTION:END -->`,
 	};
 }
 
@@ -33,10 +33,7 @@ async function removeDuplicateTasks(): Promise<void> {
 async function writeDocument(relativePath: string, id: string, title: string): Promise<void> {
 	const filePath = join(core.filesystem.docsDir, ...relativePath.split("/"));
 	await mkdir(join(filePath, ".."), { recursive: true });
-	await Bun.write(
-		filePath,
-		serializeDocument({ id, title, type: "other", createdDate: "2026-01-01 00:00", rawContent: title }),
-	);
+	await Bun.write(filePath, serializeDocument({ id, title, createdDate: "2026-01-01 00:00", rawContent: title }));
 }
 
 async function writeDecision(filename: string, id: string, title: string): Promise<void> {
@@ -54,6 +51,22 @@ async function writeDecision(filename: string, id: string, title: string): Promi
 			rawContent: "",
 		}),
 	);
+}
+
+/** The header that Git leaves after two branches changed the status of one task. */
+function conflictedTask(id: string, title: string): string {
+	return serializeTask(makeTask(id, title)).replace(
+		"status: To Do\n",
+		"<<<<<<< HEAD\nstatus: Done\n=======\nstatus: In Progress\n>>>>>>> feature\n",
+	);
+}
+
+async function readTaskFolders(): Promise<Map<string, string>> {
+	const files = new Map<string, string>();
+	for (const folder of [core.filesystem.tasksDir, core.filesystem.archiveTasksDir]) {
+		for (const name of await readdir(folder)) files.set(name, await Bun.file(join(folder, name)).text());
+	}
+	return files;
 }
 
 async function writeDuplicateTasks(): Promise<void> {
@@ -74,7 +87,6 @@ beforeEach(async () => {
 		projectName: "CLI doctor",
 		statuses: ["To Do", "In Progress", "Done"],
 		labels: [],
-		milestones: [],
 		dateFormat: "YYYY-MM-DD",
 		remoteOperations: false,
 		checkActiveBranches: false,
@@ -136,9 +148,20 @@ describe("backlog doctor", () => {
 		expect(remainingDrafts).toEqual(["draft-01 - Beta.md", "draft-1 - Alpha.md"]);
 	});
 
+	it("accepts a checkout without a drafts directory and leaves it absent", async () => {
+		await removeDuplicateTasks();
+		const draftsDir = await core.filesystem.getDraftsDir();
+		await rmdir(draftsDir);
+
+		const result = await $`bun ${cliPath} doctor`.cwd(testDir).quiet().nothrow();
+		expect(result.exitCode).toBe(0);
+		await expect(readdir(draftsDir)).rejects.toMatchObject({ code: "ENOENT" });
+	});
+
 	it.skipIf(process.platform === "win32")(
 		"surfaces an unscannable drafts directory as a finding instead of reporting healthy",
 		async () => {
+			await removeDuplicateTasks();
 			const draftsDir = await core.filesystem.getDraftsDir();
 			// chmod is a no-op for root, so confirm the directory really became unreadable first.
 			await chmod(draftsDir, 0o000);
@@ -295,164 +318,73 @@ describe("backlog doctor", () => {
 	});
 });
 
-describe("archived tasks stored outside the archive folder", () => {
-	const completedFolder = () => join(core.filesystem.backlogDir, "completed");
-
-	async function writeCompletedTask(fileName: string, task: Task): Promise<string> {
-		await mkdir(completedFolder(), { recursive: true });
-		const path = join(completedFolder(), fileName);
-		await Bun.write(path, serializeTask({ ...task, status: "Done" }));
-		return path;
-	}
-
-	it("reports them without failing, then moves them with --fix --yes and keeps names and IDs", async () => {
+describe("unreadable task files", () => {
+	it("lists each file on the board, completed or archived with the reason", async () => {
 		await removeDuplicateTasks();
-		const source = await writeCompletedTask("task-7 - Finished.md", makeTask("TASK-7", "Finished"));
-		const content = await Bun.file(source).text();
-
-		const preview = await $`bun ${cliPath} doctor`.cwd(testDir).quiet().nothrow();
-		const previewOutput = `${preview.stdout}${preview.stderr}`;
-		expect(preview.exitCode).toBe(0);
-		expect(previewOutput).toContain("No duplicate IDs, self-referential dependencies, or dependency cycles found.");
-		expect(previewOutput).toContain("1 archived task file stored outside backlog/archive/tasks:");
-		expect(previewOutput).toContain("backlog/completed/task-7 - Finished.md");
-		expect(previewOutput).toContain(
-			"'backlog doctor --fix' moves them into backlog/archive/tasks. File names and task IDs stay the same.",
+		await mkdir(core.filesystem.completedTasksDir, { recursive: true });
+		await Bun.write(join(core.filesystem.tasksDir, "task-2 - Conflict.md"), conflictedTask("TASK-2", "Conflict"));
+		await Bun.write(
+			join(core.filesystem.completedTasksDir, "task-3 - Colon.md"),
+			"---\nid: TASK-3\ntitle: Colon: in the title\nstatus: Done\n---\n",
 		);
-		expect(await Bun.file(source).exists()).toBe(true);
+		await Bun.write(
+			join(core.filesystem.archiveTasksDir, "task-4 - Mapping.md"),
+			"---\nid: TASK-4\ntitle: Mapping\nstatus: To Do\ndependencies:\n  - task: TASK-1\n---\n",
+		);
 
-		const fixed = await $`bun ${cliPath} doctor --fix --yes`.cwd(testDir).quiet().nothrow();
-		expect(fixed.exitCode).toBe(0);
-		expect(`${fixed.stdout}`).toContain("Moved 1 archived task file into backlog/archive/tasks.");
-		expect(await Bun.file(source).exists()).toBe(false);
-		expect(await Bun.file(join(core.filesystem.archiveTasksDir, "task-7 - Finished.md")).text()).toBe(content);
-		expect((await core.filesystem.listArchivedTasks()).map((task) => task.id)).toEqual(["TASK-7"]);
-
-		const after = await $`bun ${cliPath} doctor`.cwd(testDir).quiet().nothrow();
-		expect(after.exitCode).toBe(0);
-		expect(`${after.stdout}`).not.toContain("stored outside");
+		const result = await $`bun ${cliPath} doctor`.cwd(testDir).quiet().nothrow();
+		const output = `${result.stdout}${result.stderr}`;
+		expect(result.exitCode).toBe(1);
+		expect(output).not.toContain("No duplicate IDs");
+		expect(output).toMatch(/backlog\/tasks\/task-2 - Conflict\.md: .+\(line 5\)/);
+		expect(output).toMatch(/backlog\/completed\/task-3 - Colon\.md: .+\(line 3\)/);
+		expect(output).toMatch(/backlog\/archive\/tasks\/task-4 - Mapping\.md: .+dependencies/);
 	});
 
-	describe("the report for one file in the completed folder", () => {
-		const fileName = "task-7 - Finished.md";
-		const reportStart = [
-			"No duplicate IDs, self-referential dependencies, or dependency cycles found.",
-			"",
-			"1 archived task file stored outside backlog/archive/tasks:",
-			`  backlog/completed/${fileName}`,
-		];
-		const reportEnd =
-			"'backlog doctor --fix' moves them into backlog/archive/tasks. File names and task IDs stay the same.";
-		const reportLines = async () => {
-			const report = await $`bun ${cliPath} doctor`.cwd(testDir).quiet().nothrow();
-			expect(report.exitCode).toBe(0);
-			return `${report.stdout}`.trimEnd().split("\n");
-		};
+	it("does not repair duplicate task IDs while the ID in an unreadable task file is unknown", async () => {
+		// Without the check, the repair gives the free-looking TASK-2 to one of the duplicates.
+		await Bun.write(join(core.filesystem.tasksDir, "task-2 - Conflict.md"), conflictedTask("TASK-2", "Conflict"));
+		const before = await readTaskFolders();
 
-		it("says nothing about links for an ordinary folder", async () => {
-			await removeDuplicateTasks();
-			await writeCompletedTask(fileName, makeTask("TASK-7", "Finished"));
-
-			expect(await reportLines()).toEqual([...reportStart, reportEnd]);
-		});
-
-		it("names the real directory when the folder is a link to one outside the backlog directory", async () => {
-			await removeDuplicateTasks();
-			const outside = join(testDir, "shared-completed");
-			await mkdir(outside, { recursive: true });
-			await Bun.write(join(outside, fileName), serializeTask({ ...makeTask("TASK-7", "Finished"), status: "Done" }));
-			await symlink(outside, completedFolder(), "junction");
-
-			expect(await reportLines()).toEqual([
-				...reportStart,
-				`backlog/completed is a link to ${await realpath(outside)}, outside the backlog directory. The files are moved out of that folder.`,
-				reportEnd,
-			]);
-		});
-
-		it("names the real archive folder when it is a link to one outside the backlog directory", async () => {
-			await removeDuplicateTasks();
-			const outside = join(testDir, "shared-archive");
-			await mkdir(outside, { recursive: true });
-			await safeCleanup(core.filesystem.archiveTasksDir);
-			await symlink(outside, core.filesystem.archiveTasksDir, "junction");
-			await writeCompletedTask(fileName, makeTask("TASK-7", "Finished"));
-
-			expect(await reportLines()).toEqual([
-				...reportStart,
-				`backlog/archive/tasks is a link to ${await realpath(outside)}, outside the backlog directory. The files are moved into that folder.`,
-				reportEnd,
-			]);
-		});
-
-		it("names the linked archive parent destination in the doctor report and moves the task there", async () => {
-			await removeDuplicateTasks();
-			const outside = join(testDir, "shared-archive");
-			await mkdir(outside, { recursive: true });
-			const archiveParent = join(core.filesystem.backlogDir, "archive");
-			await safeCleanup(archiveParent);
-			await symlink(outside, archiveParent, "junction");
-			await writeCompletedTask(fileName, makeTask("TASK-7", "Finished"));
-			const source = join(completedFolder(), fileName);
-			const content = await Bun.file(source).text();
-			const destination = join(await realpath(outside), "tasks");
-			expect(await readdir(outside)).toEqual([]);
-
-			expect(await reportLines()).toEqual([
-				...reportStart,
-				`backlog/archive/tasks is a link to ${destination}, outside the backlog directory. The files are moved into that folder.`,
-				reportEnd,
-			]);
-			expect(await Bun.file(source).text()).toBe(content);
-
-			const fixed = await $`bun ${cliPath} doctor --fix --yes`.cwd(testDir).quiet().nothrow();
-			expect(fixed.exitCode).toBe(0);
-			expect(`${fixed.stdout}`).toContain(`backlog/archive/tasks is a link to ${destination}`);
-			expect(`${fixed.stdout}`).toContain("Moved 1 archived task file into backlog/archive/tasks.");
-			expect(await Bun.file(join(destination, fileName)).text()).toBe(content);
-			expect(await Bun.file(source).exists()).toBe(false);
-			expect((await core.filesystem.listArchivedTasks()).map((task) => task.id)).toEqual(["TASK-7"]);
-		});
+		const result = await $`bun ${cliPath} doctor --fix --yes`.cwd(testDir).quiet().nothrow();
+		const output = `${result.stdout}${result.stderr}`;
+		expect(await readTaskFolders()).toEqual(before);
+		expect(result.exitCode).toBe(1);
+		expect(output.slice(output.indexOf("Repair is blocked"))).toContain("backlog/tasks/task-2 - Conflict.md");
 	});
 
-	it("repairs duplicate IDs first, keeps the ID on the completed-folder record, then moves it", async () => {
-		// The board's TASK-1 group from the fixture, plus one ID claimed in both archived folders
-		// under the same file name.
-		const fileName = "task-41 - Same-name.md";
-		await Bun.write(join(core.filesystem.archiveTasksDir, fileName), serializeTask(makeTask("TASK-41", "Stale copy")));
-		await writeCompletedTask(fileName, makeTask("TASK-41", "Finished work"));
-
-		const preview = await $`bun ${cliPath} doctor`.cwd(testDir).quiet().nothrow();
-		const previewOutput = `${preview.stdout}${preview.stderr}`;
-		expect(preview.exitCode).toBe(1);
-		expect(previewOutput).toContain(`backlog/archive/tasks/${fileName}\n    TASK-41 -> TASK-`);
-		expect(previewOutput).toContain("1 archived task file cannot be moved because backlog/archive/tasks already has");
-
-		const fixed = await $`bun ${cliPath} doctor --fix --yes`.cwd(testDir).quiet().nothrow();
-		const fixedOutput = `${fixed.stdout}${fixed.stderr}`;
-		expect(fixed.exitCode).toBe(0);
-		expect(fixedOutput).toContain("Repaired 3 duplicate task files.");
-		expect(fixedOutput).toContain("Moved 1 archived task file into backlog/archive/tasks.");
-		expect(await readdir(completedFolder())).toEqual([]);
-		expect((await core.getTask("TASK-41"))?.title).toBe("Finished work");
-		expect((await core.previewDuplicateTaskIdRepair()).groups).toEqual([]);
-	});
-
-	it("leaves a file in place when the archive folder has another task under the same file name", async () => {
+	it("repairs duplicate documents but keeps a non-zero exit for an unreadable task file", async () => {
 		await removeDuplicateTasks();
-		const fileName = "task-5 - Same-name.md";
-		const inArchive = join(core.filesystem.archiveTasksDir, fileName);
-		await Bun.write(inArchive, serializeTask(makeTask("TASK-50", "Different task, same file name")));
-		const inCompleted = await writeCompletedTask(fileName, makeTask("TASK-5", "Finished"));
-		const before = [await Bun.file(inArchive).text(), await Bun.file(inCompleted).text()];
+		await writeDocument("doc-1 - Alpha.md", "doc-1", "Alpha");
+		await writeDocument("doc-01 - Beta.md", "doc-01", "Beta");
+		await Bun.write(join(core.filesystem.tasksDir, "task-2 - Conflict.md"), conflictedTask("TASK-2", "Conflict"));
 
-		const fixed = await $`bun ${cliPath} doctor --fix --yes`.cwd(testDir).quiet().nothrow();
-		const output = `${fixed.stdout}${fixed.stderr}`;
+		const result = await $`bun ${cliPath} doctor --fix --yes`.cwd(testDir).quiet().nothrow();
+		expect(result.stdout.toString()).toContain("Repaired 1 duplicate document file");
+		expect(result.exitCode).toBe(1);
+	});
 
-		expect(fixed.exitCode).toBe(1);
-		expect(output).toContain(`backlog/completed/${fileName}`);
-		expect(output).toContain("Rename or remove one file of each pair by hand.");
-		expect([await Bun.file(inArchive).text(), await Bun.file(inCompleted).text()]).toEqual(before);
+	it("names the files on stderr of task list and search and keeps the output of the readable tasks", async () => {
+		await removeDuplicateTasks();
+		const reads = [
+			["task", "list", "--plain"],
+			["task", "list", "--json"],
+			["search", "Alpha", "--plain"],
+			["search", "Alpha", "--json"],
+		];
+		const read = (args: string[]) => $`bun ${cliPath} ${args}`.cwd(testDir).quiet().nothrow();
+		const healthy = await Promise.all(reads.map(read));
+		await Bun.write(join(core.filesystem.tasksDir, "task-2 - Conflict.md"), conflictedTask("TASK-2", "Conflict"));
+		const damaged = await Promise.all(reads.map(read));
+
+		for (const [index, args] of reads.entries()) {
+			const [before, after] = [healthy[index], damaged[index]];
+			expect(before?.stderr.toString(), args.join(" ")).toBe("");
+			expect(after?.exitCode, args.join(" ")).toBe(0);
+			expect(after?.stdout.toString(), args.join(" ")).toBe(before?.stdout.toString() ?? "");
+			expect(after?.stderr.toString(), args.join(" ")).toContain("backlog/tasks/task-2 - Conflict.md");
+			expect(after?.stderr.toString(), args.join(" ")).toContain("Run 'backlog doctor'");
+		}
 	});
 });
 
@@ -668,7 +600,7 @@ describe("document and decision identity", () => {
 		expect(output).toContain("Fix the frontmatter id or rename each file so they agree.");
 	});
 
-	it("detects duplicate document and decision IDs", async () => {
+	it("detects and previews duplicate document and decision IDs", async () => {
 		await writeDocument("doc-1 - Alpha.md", "doc-1", "Alpha");
 		await writeDocument("nested/doc-01 - Beta.md", "doc-01", "Beta");
 		await writeDecision("decision-2 - Gamma.md", "decision-2", "Gamma");
@@ -677,12 +609,17 @@ describe("document and decision identity", () => {
 		const result = await $`bun ${cliPath} doctor`.cwd(testDir).quiet().nothrow();
 		const output = `${result.stdout}${result.stderr}`;
 		expect(result.exitCode).toBe(1);
-		expect(output).toContain("Duplicate document IDs (diagnostic only)");
+		expect(output).toContain("Duplicate document IDs:");
+		expect(output).not.toContain("Duplicate document IDs (diagnostic only)");
 		expect(output).toContain("backlog/docs/doc-1 - Alpha.md");
 		expect(output).toContain("backlog/docs/nested/doc-01 - Beta.md");
-		expect(output).toContain("Duplicate decision IDs (diagnostic only)");
+		expect(output).toContain("Duplicate decision IDs:");
+		expect(output).not.toContain("Duplicate decision IDs (diagnostic only)");
 		expect(output).toContain("backlog/decisions/decision-2 - Gamma.md");
 		expect(output).toContain("backlog/decisions/decision-002 - Delta.md");
+		expect(output).toContain("Document and decision repair preview (no files changed):");
+		expect(output).toContain("doc-01 -> doc-2");
+		expect(output).toContain("decision-002 -> decision-3");
 	});
 
 	it("surfaces documents and decisions without an id as malformed", async () => {
@@ -761,16 +698,74 @@ describe("document and decision identity", () => {
 		expect(output).not.toContain("not found");
 	});
 
-	it("refuses to repair document findings with --fix", async () => {
+	it("repairs duplicate document and decision IDs (including non-standard filenames) with --fix --yes while refusing malformed findings", async () => {
 		await writeDocument("doc-1 - Alpha.md", "doc-1", "Alpha");
-		await writeDocument("nested/doc-01 - Beta.md", "doc-01", "Beta");
+		await writeDocument("nested/my-copy.md", "doc-1", "Copied Spec");
+		await writeDecision("decision-2 - Gamma.md", "decision-2", "Gamma");
+		await writeDecision("decision-002 - Delta.md", "decision-002", "Delta");
+		await Bun.write(
+			join(core.filesystem.tasksDir, "task-5 - Ref.md"),
+			serializeTask({ ...makeTask("TASK-5", "Ref"), rawContent: "See doc-1 and decision-2." }),
+		);
 
-		const result = await $`bun ${cliPath} doctor --fix --yes`.cwd(testDir).quiet().nothrow();
-		const output = `${result.stdout}${result.stderr}`;
-		expect(result.exitCode).toBe(1);
-		expect(output).toContain("cannot be repaired automatically");
+		const repaired = await $`bun ${cliPath} doctor --fix --yes`.cwd(testDir).quiet().nothrow();
+		const repairedOutput = `${repaired.stdout}${repaired.stderr}`;
+		expect(repaired.exitCode).toBe(0);
+		expect(repairedOutput).toContain("Repaired 1 duplicate document file and 1 duplicate decision file.");
+		expect(repairedOutput).toContain("Review the 1 reported reference line");
 		expect(await Bun.file(join(core.filesystem.docsDir, "doc-1 - Alpha.md")).exists()).toBe(true);
-		expect(await Bun.file(join(core.filesystem.docsDir, "nested", "doc-01 - Beta.md")).exists()).toBe(true);
+		expect(await Bun.file(join(core.filesystem.docsDir, "nested", "doc-2 - Copied-Spec.md")).exists()).toBe(true);
+		expect(await Bun.file(join(core.filesystem.docsDir, "nested", "my-copy.md")).exists()).toBe(false);
+		expect((await core.getDocument("doc-1"))?.title).toBe("Alpha");
+		expect((await core.getDocument("doc-2"))?.title).toBe("Copied Spec");
+		expect((await core.getDecision("decision-2"))?.title).toBe("Gamma");
+		expect((await core.getDecision("decision-3"))?.title).toBe("Delta");
+		expect(await Bun.file(join(core.filesystem.tasksDir, "task-5 - Ref.md")).text()).toContain(
+			"See doc-1 and decision-2.",
+		);
+
+		const clean = await $`bun ${cliPath} doctor`.cwd(testDir).quiet().nothrow();
+		expect(clean.exitCode).toBe(0);
+
+		await writeDocument("orphan.md", "", "Orphan doc");
+		const malformed = await $`bun ${cliPath} doctor --fix --yes`.cwd(testDir).quiet().nothrow();
+		expect(malformed.exitCode).toBe(1);
+		expect(`${malformed.stdout}${malformed.stderr}`).toContain("cannot be repaired automatically");
+	});
+
+	it("reserves document and decision IDs across sibling git worktrees and preserves leading --- bodies", async () => {
+		const worktreeDir = createUniqueTestDir("cli-doctor-worktree");
+		try {
+			await $`git init -b main`.cwd(testDir).quiet();
+			await $`git config user.name test`.cwd(testDir).quiet();
+			await $`git config user.email test@example.com`.cwd(testDir).quiet();
+			const ruleBody = "---\n\nRule paragraph\n\n---\n\nkey: value\n---\n\nTail text";
+			const doc = await core.createDocumentFromInput({ title: "Rule Doc", content: ruleBody });
+			expect(doc.id).toBe("doc-1");
+			expect((await core.getDocument("doc-1"))?.rawContent).toBe(ruleBody);
+			const updatedDoc = await core.updateDocumentFromInput({ id: "doc-1", title: "Renamed Rule Doc" });
+			expect(updatedDoc.rawContent).toBe(ruleBody);
+
+			const dec = await core.createDecisionFromInput({ title: "Rule Decision", context: ruleBody });
+			expect(dec.id).toBe("decision-1");
+			expect((await core.getDecision("decision-1"))?.context).toBe(ruleBody);
+
+			await $`git add .`.cwd(testDir).quiet();
+			await $`git -c commit.gpgsign=false commit -m "initial"`.cwd(testDir).quiet();
+			await $`git worktree add -b sibling ${worktreeDir}`.cwd(testDir).quiet();
+
+			const siblingCore = new Core(worktreeDir);
+			const siblingDoc = await siblingCore.createDocumentFromInput({ title: "Sibling Uncommitted Doc" });
+			const siblingDec = await siblingCore.createDecisionFromInput({ title: "Sibling Uncommitted Decision" });
+			expect(siblingDoc.id).toBe("doc-2");
+			expect(siblingDec.id).toBe("decision-2");
+
+			expect(await core.generateNextId(EntityType.Document)).toBe("doc-3");
+			expect(await core.generateNextId(EntityType.Decision)).toBe("decision-3");
+		} finally {
+			await $`git worktree remove --force ${worktreeDir}`.cwd(testDir).quiet().nothrow();
+			await safeCleanup(worktreeDir);
+		}
 	});
 
 	it("blocks ambiguous document reads and mutations instead of picking a winner", async () => {
@@ -780,7 +775,7 @@ describe("document and decision identity", () => {
 		const alphaBefore = await Bun.file(alphaPath).text();
 
 		const view = await $`bun ${cliPath} doc view doc-1 --plain`.cwd(testDir).quiet().nothrow();
-		const update = await $`bun ${cliPath} doc update doc-1 --title Changed`.cwd(testDir).quiet().nothrow();
+		const update = await $`bun ${cliPath} doc edit doc-1 --title Changed`.cwd(testDir).quiet().nothrow();
 
 		for (const result of [view, update]) {
 			const output = `${result.stdout}${result.stderr}`;
@@ -791,5 +786,127 @@ describe("document and decision identity", () => {
 			expect(output).toContain("backlog doctor");
 		}
 		expect(await Bun.file(alphaPath).text()).toBe(alphaBefore);
+	});
+
+	it("reports and repairs unambiguous unmarked task sections while leaving ambiguous ones for review", async () => {
+		const cleanTaskPath = join(core.filesystem.tasksDir, "task-10 - Legacy.md");
+		const ambigTaskPath = join(core.filesystem.tasksDir, "task-11 - Ambiguous.md");
+		const cleanContent = [
+			"---",
+			"id: TASK-10",
+			"title: Legacy",
+			"status: To Do",
+			"---",
+			"",
+			"## Description",
+			"",
+			"Legacy body",
+			"",
+			"```md",
+			"## Description",
+			"",
+			"Fenced example",
+			"```",
+			"",
+			"## Acceptance Criteria",
+			"",
+			"- [ ] First criterion",
+			"- [x] Second criterion",
+			"",
+		].join("\n");
+		const ambigContent = [
+			"---",
+			"id: TASK-11",
+			"title: Ambiguous",
+			"status: To Do",
+			"---",
+			"",
+			"## Description",
+			"",
+			"Intro text",
+			"",
+			"## Overview",
+			"",
+			"Custom subheading",
+			"",
+		].join("\n");
+		await Bun.write(cleanTaskPath, cleanContent);
+		await Bun.write(ambigTaskPath, ambigContent);
+
+		const preview = await $`bun ${cliPath} doctor`.cwd(testDir).quiet().nothrow();
+		const previewOut = `${preview.stdout}${preview.stderr}`;
+		expect(preview.exitCode).toBe(1);
+		expect(previewOut).toContain("Unmarked task or draft sections (repairable):");
+		expect(previewOut).toContain("backlog/tasks/task-10 - Legacy.md: Description, Acceptance Criteria");
+		expect(previewOut).toContain("Ambiguous unmarked task or draft sections (manual review required):");
+		expect(previewOut).toContain("backlog/tasks/task-11 - Ambiguous.md");
+		expect(previewOut).toContain('followed by unrecognized heading "## Overview"');
+
+		const fixed = await $`bun ${cliPath} doctor --fix --yes`.cwd(testDir).quiet().nothrow();
+		const fixedOut = `${fixed.stdout}${fixed.stderr}`;
+		expect(fixed.exitCode).toBe(1);
+		expect(fixedOut).toContain("Added section markers to 1 task or draft");
+		expect(fixedOut).toContain("Ambiguous unmarked section findings still require manual review.");
+
+		const repairedText = await Bun.file(cleanTaskPath).text();
+		expect(repairedText).toContain(
+			"<!-- SECTION:DESCRIPTION:BEGIN -->\nLegacy body\n\n```md\n## Description\n\nFenced example\n```\n<!-- SECTION:DESCRIPTION:END -->",
+		);
+		expect(repairedText).toContain(
+			"<!-- AC:BEGIN -->\n- [ ] #1 First criterion\n- [x] #2 Second criterion\n<!-- AC:END -->",
+		);
+		expect(await Bun.file(ambigTaskPath).text()).toBe(ambigContent);
+
+		await unlink(ambigTaskPath);
+		await Bun.write(
+			join(core.filesystem.tasksDir, "task-12 - Fenced.md"),
+			[
+				"---",
+				"id: TASK-12",
+				"title: Fenced",
+				"status: To Do",
+				"---",
+				"",
+				"## Description",
+				"",
+				"<!-- SECTION:DESCRIPTION:BEGIN -->",
+				"Real description",
+				"<!-- SECTION:DESCRIPTION:END -->",
+				"",
+				"## Template",
+				"",
+				"```md",
+				"## Description",
+				"",
+				"Fenced example",
+				"```",
+				"",
+			].join("\n"),
+		);
+		const healthy = await $`bun ${cliPath} doctor`.cwd(testDir).quiet().nothrow();
+		expect(healthy.exitCode).toBe(0);
+		expect(healthy.stdout.toString()).toContain(
+			"No duplicate IDs, self-referential dependencies, or dependency cycles found.",
+		);
+	});
+
+	it("refreshes the unmarked section plan after repairing duplicate task IDs in the same --fix run", async () => {
+		const alphaPath = join(core.filesystem.tasksDir, "task-1 - Alpha.md");
+		const betaPath = join(core.filesystem.tasksDir, "task-01 - Beta.md");
+		await Bun.write(alphaPath, "---\nid: TASK-1\ntitle: Alpha\nstatus: To Do\n---\n\n## Description\n\nAlpha body\n");
+		await Bun.write(betaPath, "---\nid: TASK-01\ntitle: Beta\nstatus: To Do\n---\n\n## Description\n\nBeta body\n");
+
+		const fixed = await $`bun ${cliPath} doctor --fix --yes`.cwd(testDir).quiet().nothrow();
+		const output = `${fixed.stdout}${fixed.stderr}`;
+		expect(fixed.exitCode).toBe(0);
+		expect(output).toContain("Repaired 1 duplicate task");
+		expect(output).toContain("Added section markers to 2 task or draft files");
+
+		const alphaAfter = await Bun.file(alphaPath).text();
+		expect(alphaAfter).toContain("<!-- SECTION:DESCRIPTION:BEGIN -->\nAlpha body\n<!-- SECTION:DESCRIPTION:END -->");
+		const renamedPath = join(core.filesystem.tasksDir, "task-2 - Beta.md");
+		expect(await Bun.file(renamedPath).text()).toContain(
+			"<!-- SECTION:DESCRIPTION:BEGIN -->\nBeta body\n<!-- SECTION:DESCRIPTION:END -->",
+		);
 	});
 });

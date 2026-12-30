@@ -3,6 +3,7 @@ import { JSDOM } from "jsdom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
+import { toTaskDetail } from "../core/task-detail.ts";
 import type { Task } from "../types/index.ts";
 import TaskDetails from "../web/components/TaskDetails.tsx";
 import { ThemeProvider } from "../web/contexts/ThemeContext.tsx";
@@ -70,7 +71,7 @@ async function renderPage(
 				<ThemeProvider>
 					{task && (
 						<TaskDetails
-							task={task}
+							task={toTaskDetail(task, { tasks: [task], archivedTasks: [], statuses: undefined })}
 							isDraftMode={props.isDraftMode}
 							onClose={props.onClose ?? (() => {})}
 							onSaved={props.onSaved}
@@ -158,7 +159,7 @@ describe("Web task demotion from the task page", () => {
 		const originalDemoteTask = apiClient.demoteTask.bind(apiClient);
 		apiClient.demoteTask = async () => {
 			apiCalls += 1;
-			return { success: true, cleanedTaskIds: [] };
+			return { success: true, cleanedRecordIds: [], notCleaned: [] };
 		};
 		window.confirm = () => false;
 
@@ -177,7 +178,7 @@ describe("Web task demotion from the task page", () => {
 		const originalDemoteTask = apiClient.demoteTask.bind(apiClient);
 		apiClient.demoteTask = async (id) => {
 			events.push(`api:${id}`);
-			return { success: true, cleanedTaskIds: [] };
+			return { success: true, cleanedRecordIds: [], notCleaned: [] };
 		};
 		window.confirm = () => true;
 		window.addEventListener("drafts-updated", () => events.push("drafts"), { once: true });
@@ -265,7 +266,7 @@ describe("Web task demotion from the task page", () => {
 		apiClient.demoteTask = async () => {
 			markStarted?.();
 			await requestRelease;
-			return { success: true, cleanedTaskIds: [] };
+			return { success: true, cleanedRecordIds: [], notCleaned: [] };
 		};
 		window.confirm = () => true;
 		const onDraftsUpdated = () => draftEvents++;

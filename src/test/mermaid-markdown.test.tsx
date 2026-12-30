@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { sourceOffset, withoutProseComments } from "../web/utils/reading-markdown";
 import { JSDOM } from "jsdom";
 import { renderToString } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
@@ -100,6 +101,29 @@ describe("MermaidMarkdown", () => {
 		expect(html).toContain("<strong>markdown</strong>");
 	});
 
+	it("hides prose comments before rendering Markdown and linking tasks", () => {
+		const page = renderDocument([
+			"Before",
+			"<!-- Review **this** for TASK-100\n\n[Details](/draft) -->",
+			"See <!-- TASK-200 -->BACK-123.<!-- remove me --!>",
+		].join("\n\n"));
+
+		expect(textOf(page, "p")).toEqual(["Before", "See BACK-123."]);
+		expect(textOf(page, "a")).toEqual(["BACK-123"]);
+	});
+
+	it("keeps comment examples in code and shows an unfinished comment as text", () => {
+		const page = renderDocument([
+			"<!-- still editing",
+			"Inline `<!-- example -->`",
+			"```md\n<!-- fenced -->\n```",
+			"    <!-- indented -->",
+		].join("\n\n"));
+
+		expect(textOf(page, "code")).toEqual(["<!-- example -->", "<!-- fenced -->\n", "<!-- indented -->\n"]);
+		expect(textOf(page, "p")).toEqual(["<!-- still editing", "Inline <!-- example -->"]);
+	});
+
 	it("shows angle brackets inside inline code as written", () => {
 		const rendered = renderDocument("Inline `<repo>`, `</repo>` and `&lt;mode&gt;`.");
 
@@ -170,6 +194,14 @@ describe("MermaidMarkdown", () => {
 		const html = renderMarkdown("Related task: TASK-358.8 and BACK-123.");
 
 		expect(taskLinks(html)).toEqual(["/tasks/TASK-358.8/task-task-3588", "/tasks/BACK-123/task-back-123"]);
+	});
+
+	it("hides paired wiki brackets only for a recognized mention in prose", () => {
+		const source = "See [[AUTH-1]] and [[AUTH-2]]. Keep [[AUTH-3]], [AUTH-1], `[[AUTH-2]]` and [example](/docs).";
+		const html = renderMarkdown(source, taskFixtures("AUTH-1", "AUTH-2"));
+		const page = new JSDOM(html).window.document;
+		expect(page.querySelector("p")?.textContent).toBe("See AUTH-1 and AUTH-2. Keep [[AUTH-3]], [AUTH-1], [[AUTH-2]] and example.");
+		expect(taskLinks(html)).toEqual(["/tasks/AUTH-1/task-auth-1", "/tasks/AUTH-2/task-auth-2", "/tasks/AUTH-1/task-auth-1"]);
 	});
 
 	it("links task IDs written in lower case to their canonical task", () => {
@@ -292,5 +324,13 @@ describe("MermaidMarkdown", () => {
 			lines[line] = text;
 			expect(toggled[i]).toBe(lines.join("\n"));
 		});
+	});
+
+	it("maps a checkbox behind a hidden comment back to the stored source", () => {
+		const source = "<!-- hidden -->\n\n- [ ] one";
+		const visible = withoutProseComments(source);
+		const offset = sourceOffset(source, visible.indexOf("- [ ]"));
+
+		expect(toggleTaskListItem(source, offset, true)).toBe("<!-- hidden -->\n\n- [x] one");
 	});
 });

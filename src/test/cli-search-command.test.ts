@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdir } from "node:fs/promises";
+import { join, relative } from "node:path";
 import { $ } from "bun";
 import { Core } from "../index.ts";
 import { getTestCliPath } from "./test-cli.ts";
@@ -53,7 +54,6 @@ describe("CLI search command", () => {
 		await core.filesystem.saveDocument({
 			id: "doc-1",
 			title: "Search Architecture Notes",
-			type: "guide",
 			createdDate: "2025-09-18",
 			rawContent: "# Search Architecture Notes\nCentral search design",
 		});
@@ -104,6 +104,14 @@ describe("CLI search command", () => {
 		expect(priorityStdout).toContain("TASK-2 - High priority follow-up");
 	});
 
+	it("rejects a status that the project does not have", async () => {
+		const result = await $`bun ${cliPath} search central --status Bogus --json`.cwd(TEST_DIR).nothrow().quiet();
+
+		expect(result.exitCode).toBe(1);
+		expect(result.stdout.toString()).toBe("");
+		expect(result.stderr.toString()).toContain("Invalid status: Bogus. Valid statuses are: To Do, In Progress, Done");
+	});
+
 	it("applies result limit", async () => {
 		const result = await $`bun ${cliPath} search search --plain --limit 1`.cwd(TEST_DIR).quiet();
 		expect(result.exitCode).toBe(0);
@@ -135,5 +143,78 @@ describe("CLI search command", () => {
 		expect(filterStdout).toContain("TASK-2 - High priority follow-up");
 		expect(filterStdout).not.toContain("TASK-1 - Central search integration");
 		expect(filterStdout).not.toContain("Documents:");
+	});
+
+	it("filters by assignee and labels across single-project and workspace CLI search", async () => {
+		const core = new Core(TEST_DIR);
+		await core.createTask(
+			{
+				id: "task-3",
+				title: "OAuth search audit",
+				status: "To Do",
+				assignee: ["@sara"],
+				createdDate: "2025-09-18",
+				labels: ["search", "security"],
+				dependencies: [],
+				rawContent: "Central search security audit",
+				description: "Central search security audit",
+			},
+			false,
+		);
+		await core.filesystem.saveDocument({
+			id: "doc-2",
+			title: "Search Security Runbook",
+			createdDate: "2025-09-18",
+			labels: ["search", "security"],
+			rawContent: "# Search Security Runbook\nCentral security policy",
+		});
+
+		const assigneeOut = (await $`bun ${cliPath} search central -a @sara --plain`.cwd(TEST_DIR).text()).trim();
+		expect(assigneeOut).toContain("TASK-3 - OAuth search audit");
+		expect(assigneeOut).not.toContain("TASK-1");
+		expect(assigneeOut).not.toContain("Documents:");
+		expect(assigneeOut).not.toContain("Decisions:");
+
+		const labelsOut = (await $`bun ${cliPath} search central -l search,security --plain`.cwd(TEST_DIR).text()).trim();
+		expect(labelsOut).toContain("TASK-3 - OAuth search audit");
+		expect(labelsOut).not.toContain("TASK-1");
+		expect(labelsOut).toContain("doc-2 - Search Security Runbook");
+		expect(labelsOut).not.toContain("doc-1");
+		expect(labelsOut).not.toContain("Decisions:");
+
+		const badAssigneeType = await $`bun ${cliPath} search central -a @sara --type document --plain`
+			.cwd(TEST_DIR)
+			.nothrow()
+			.quiet();
+		expect(badAssigneeType.exitCode).toBe(1);
+		expect(badAssigneeType.stderr.toString()).toContain("--assignee filters task results.");
+
+		const badLabelType = await $`bun ${cliPath} search central -l security --type decision --plain`
+			.cwd(TEST_DIR)
+			.nothrow()
+			.quiet();
+		expect(badLabelType.exitCode).toBe(1);
+		expect(badLabelType.stderr.toString()).toContain("--labels filters task and document results.");
+
+		const workspaceDir = createUniqueTestDir("test-cli-workspace-search-filters");
+		await mkdir(join(workspaceDir, "backlog"), { recursive: true });
+		try {
+			const relProjectPath = relative(workspaceDir, TEST_DIR).replace(/\\/g, "/");
+			await Bun.write(
+				join(workspaceDir, "backlog", "config.yml"),
+				`project_name: "Search WS"\nprojects: ["${relProjectPath}"]\n`,
+			);
+			const wsAssignee = await $`bun ${cliPath} search central -a @sara --plain`.cwd(workspaceDir).text();
+			expect(wsAssignee).toContain("TASK-3");
+			expect(wsAssignee).not.toContain("TASK-1");
+			expect(wsAssignee).not.toContain("doc-2");
+
+			const wsLabels = await $`bun ${cliPath} search central -l search,security --plain`.cwd(workspaceDir).text();
+			expect(wsLabels).toContain("TASK-3");
+			expect(wsLabels).toContain("doc-2");
+			expect(wsLabels).not.toContain("decision-1");
+		} finally {
+			await safeCleanup(workspaceDir);
+		}
 	});
 });

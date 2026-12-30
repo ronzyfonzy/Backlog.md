@@ -100,12 +100,15 @@ subtasks: ["task-1.1", "task-1.2"]
 
 ## Description
 
+<!-- SECTION:DESCRIPTION:BEGIN -->
 Fix the login bug that prevents users from signing in.
+<!-- SECTION:DESCRIPTION:END -->
 
 ## Acceptance Criteria
-
-- [ ] Login form validates correctly
-- [ ] Error messages are displayed properly`;
+<!-- AC:BEGIN -->
+- [ ] #1 Login form validates correctly
+- [ ] #2 Error messages are displayed properly
+<!-- AC:END -->`;
 
 			const task = parseTask(content);
 
@@ -149,6 +152,26 @@ Just a basic task.`;
 			expect(task.subtasks).toBeUndefined();
 		});
 
+		it("keeps empty body fields independent and includes trailing whitespace in the file revision", () => {
+			const header = "---\nid: task-2\ntitle: Simple task\n---";
+			const task = parseTask(header);
+			const padded = parseTask(`${header}\r\n \t\r\n`);
+
+			expect(task).toMatchObject({
+				rawContent: "",
+				description: "",
+				acceptanceCriteriaItems: [],
+				definitionOfDoneItems: [],
+				comments: [],
+			});
+			expect(task).not.toHaveProperty("questions");
+			expect(padded.fileRevision).not.toBe(task.fileRevision);
+			expect(padded).toStrictEqual({ ...task, fileRevision: padded.fileRevision });
+			expect(padded.acceptanceCriteriaItems).not.toBe(task.acceptanceCriteriaItems);
+			expect(padded.definitionOfDoneItems).not.toBe(task.definitionOfDoneItems);
+			expect(padded.comments).not.toBe(task.comments);
+		});
+
 		it("should parse unquoted created_date", () => {
 			const content = `---
 id: task-5
@@ -161,7 +184,7 @@ created_date: 2025-06-08
 			expect(task.createdDate).toBe("2025-06-08");
 		});
 
-		it("should parse created_date in short format", () => {
+		it("leaves ambiguous two-digit year dates untouched instead of guessing a century", () => {
 			const content = `---
 id: task-6
 title: "Short"
@@ -170,7 +193,7 @@ created_date: 08-06-25
 
 			const task = parseTask(content);
 
-			expect(task.createdDate).toBe("2025-06-08");
+			expect(task.createdDate).toBe("08-06-25");
 		});
 
 		it("should preserve frontmatter when title contains dollar-sign digit sequences", () => {
@@ -205,10 +228,11 @@ title: "Test with mixed criteria"
 ---
 
 ## Acceptance Criteria
-
-- [ ] Todo item
-- [x] Done item
-- [ ] Another todo`;
+<!-- AC:BEGIN -->
+- [ ] #1 Todo item
+- [x] #2 Done item
+- [ ] #3 Another todo
+<!-- AC:END -->`;
 
 			const task = parseTask(content);
 
@@ -217,6 +241,28 @@ title: "Test with mixed criteria"
 				"Done item",
 				"Another todo",
 			]);
+		});
+
+		it("leaves unmarked task headings out of managed sections", () => {
+			const content = `---
+id: task-unmarked
+title: "Unmarked headings"
+---
+
+## Description
+
+Unmarked description text.
+
+## Acceptance Criteria
+
+- [ ] Unmarked criterion`;
+
+			const task = parseTask(content);
+
+			expect(task.description).toBe("");
+			expect(task.acceptanceCriteriaItems).toEqual([]);
+			expect(task.rawContent).toContain("## Description");
+			expect(task.rawContent).toContain("- [ ] Unmarked criterion");
 		});
 
 		it("should parse unquoted assignee names starting with @", () => {
@@ -364,13 +410,12 @@ Some context.`;
 	});
 
 	describe("parseDocument", () => {
-		it("should parse a document", () => {
+		it("should parse and serialize a document with labels and omit empty labels", () => {
 			const content = `---
 id: doc-1
 title: "API Guide"
-type: "guide"
 created_date: 2025-06-07
-tags: [api]
+labels: [api, guide]
 ---
 
 Document body.`;
@@ -379,10 +424,14 @@ Document body.`;
 
 			expect(doc.id).toBe("doc-1");
 			expect(doc.title).toBe("API Guide");
-			expect(doc.type).toBe("guide");
 			expect(doc.createdDate).toBe("2025-06-07");
-			expect(doc.tags).toEqual(["api"]);
+			expect(doc.labels).toEqual(["api", "guide"]);
 			expect(doc.rawContent).toBe("Document body.");
+
+			const serialized = serializeDocument({ ...doc, labels: [] });
+			const reparsed = parseMarkdown(serialized);
+			expect(reparsed.frontmatter).not.toHaveProperty("labels");
+			expect(reparsed.frontmatter).not.toHaveProperty("type");
 		});
 	});
 });

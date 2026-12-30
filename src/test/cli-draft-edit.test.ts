@@ -3,10 +3,12 @@ import { mkdir, readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { $ } from "bun";
 import { pickTaskForEditWizard } from "../commands/task-wizard.ts";
+import { taskRevision } from "../core/task-fields.ts";
 import { isTaskLockError } from "../file-system/operations.ts";
 import { Core } from "../index.ts";
 import { serializeTask } from "../markdown/serializer.ts";
 import type { Task } from "../types/index.ts";
+import { RecordChangedError } from "../utils/revision.ts";
 import { findDuplicateDraftFilenameGroups } from "../utils/task-path.ts";
 import { getTestCliPath } from "./test-cli.ts";
 import {
@@ -56,8 +58,7 @@ describe("CLI draft edit", () => {
 				.quiet();
 		const output = normalizeCliOutput(result.stdout.toString());
 		expect(result.exitCode).toBe(0);
-		expect(output).toContain("Renamed draft");
-		expect(output).not.toContain("Updated ");
+		expect(output).toMatch(new RegExp(`^Updated draft ${draft.id}\nRevision: \\S+\n$`));
 
 		const core = new Core(TEST_DIR);
 		const reloaded = await core.filesystem.loadDraft(draft.id);
@@ -66,6 +67,17 @@ describe("CLI draft edit", () => {
 		expect(reloaded?.assignee).toEqual(["@alice"]);
 		expect(reloaded?.labels).toEqual(["ui"]);
 		expect(reloaded?.status).toBe("Draft");
+
+		const blank = await $`bun ${CLI_PATH} draft edit ${draft.id} -a ${""} --clear-labels`
+			.cwd(TEST_DIR)
+			.quiet()
+			.nothrow();
+		expect(blank.exitCode).toBe(1);
+		expect(blank.stderr.toString()).toContain("--clear-assignees");
+		expect(await core.filesystem.loadDraft(draft.id)).toMatchObject({ assignee: ["@alice"], labels: ["ui"] });
+
+		await $`bun ${CLI_PATH} draft edit ${draft.id} --clear-assignees`.cwd(TEST_DIR).quiet();
+		expect((await core.filesystem.loadDraft(draft.id))?.assignee).toEqual([]);
 	});
 
 	it("reports an unchanged no-flag edit without mutating the draft", async () => {
@@ -352,12 +364,8 @@ describe("CLI draft edit", () => {
 describe("atomic draft editing", () => {
 	let TEST_DIR: string;
 	let setup: Core;
-	let originalGlobalLockEnv: string | undefined;
 
 	beforeEach(async () => {
-		originalGlobalLockEnv = process.env.USE_GLOBAL_TASK_ID_LOCK;
-		delete process.env.USE_GLOBAL_TASK_ID_LOCK;
-
 		TEST_DIR = createUniqueTestDir("test-atomic-draft-edit");
 		await mkdir(TEST_DIR, { recursive: true });
 		setup = new Core(TEST_DIR);
@@ -366,11 +374,6 @@ describe("atomic draft editing", () => {
 
 	afterEach(async () => {
 		setup.disposeContentStore();
-		if (originalGlobalLockEnv === undefined) {
-			delete process.env.USE_GLOBAL_TASK_ID_LOCK;
-		} else {
-			process.env.USE_GLOBAL_TASK_ID_LOCK = originalGlobalLockEnv;
-		}
 		await safeCleanup(TEST_DIR);
 	});
 
@@ -531,7 +534,7 @@ describe("atomic draft editing", () => {
 		const promotingCore = new Core(TEST_DIR);
 		try {
 			expect(await promotingCore.filesystem.loadDraft(draftId)).not.toBeNull();
-			expect(await promotingCore.promoteDraft(draftId, false)).toBe(true);
+			expect(await promotingCore.promoteDraft(draftId, false)).not.toBeNull();
 			expect(await promotingCore.filesystem.loadDraft(draftId)).toBeNull();
 		} finally {
 			promotingCore.disposeContentStore();
@@ -982,6 +985,7 @@ describe("draft identity edge cases", () => {
 			"--title",
 			"--description",
 			"--assignee",
+			"--clear-assignees",
 			"--label",
 			"--add-label",
 			"--remove-label",
@@ -996,7 +1000,12 @@ describe("draft identity edge cases", () => {
 			"--comment",
 			"--final-summary",
 			"--depends-on",
+			"--add-dep",
+			"--remove-dep",
 			"--clear-deps",
+			"--add-modified-file",
+			"--remove-modified-file",
+			"--clear-modified-files",
 			"--ref",
 			"--add-ref",
 			"--doc",
@@ -1009,5 +1018,37 @@ describe("draft identity edge cases", () => {
 		]) {
 			expect(output).toContain(flag);
 		}
+	});
+
+	it("invalidates a draft revision after A -> B -> A edits while preserving it on no-op edits", async () => {
+		const core = new Core(TEST_DIR);
+		await $`bun ${CLI_PATH} draft create "Original draft" -l alpha`.cwd(TEST_DIR).quiet();
+		const draftPath = await core.filesystem.resolveDraftFilePath("DRAFT-1");
+		if (!draftPath) throw new Error("Missing draft file");
+		const reference = await core.filesystem.draftReferenceFromPath(draftPath);
+		const before = taskRevision(reference.task);
+
+		const noop = await core.updateDraftFromInput(
+			reference,
+			{ title: "Original draft", expectedRevision: before },
+			false,
+		);
+		expect(taskRevision(noop)).toBe(before);
+
+		const changed = await core.updateDraftFromInput(reference, { labels: ["beta"], expectedRevision: before }, false);
+		const restored = await core.updateDraftFromInput(
+			{ ...reference, filePath: changed.filePath ?? reference.filePath },
+			{ labels: ["alpha"], expectedRevision: taskRevision(changed) },
+			false,
+		);
+		expect(restored.labels).toEqual(["alpha"]);
+		expect(taskRevision(restored)).not.toBe(before);
+		await expect(
+			core.updateDraftFromInput(
+				{ ...reference, filePath: restored.filePath ?? reference.filePath },
+				{ description: "Stale draft edit", expectedRevision: before },
+				false,
+			),
+		).rejects.toThrow(RecordChangedError);
 	});
 });

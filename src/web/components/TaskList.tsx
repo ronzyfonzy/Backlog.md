@@ -1,9 +1,11 @@
 import { useId, useState } from "react";
-import type { Task } from "../../types";
-import { sectionTasks, sortTasks } from "../../utils/task-sorting.ts";
+import type { Task, TaskRecordState } from "../../types";
+import { sectionTasks, sortTasks, type TaskViewSort } from "../../utils/task-sorting.ts";
 import { newestOpenQuestion } from "../../utils/task-questions.ts";
 import { findTopLevelTasks } from "../../utils/task-subtasks.ts";
 import { getTerminalStatus } from "../../utils/terminal-status.ts";
+import { useI18n } from "../contexts/I18nContext";
+import type { TranslationKey } from "../i18n";
 import {
 	readSubtaskLevel,
 	type SubtaskLevels,
@@ -11,27 +13,29 @@ import {
 	type TaskNesting,
 	useSubtaskLevels,
 } from "../lib/task-nesting.ts";
-import { taskLinkLabel } from "../lib/task-links.ts";
+import { taskMotionKey } from "../lib/task-motion";
 import AcceptanceCriteriaProgress from "./AcceptanceCriteriaProgress";
 import CleanupButton from "./CleanupButton";
 import OpenQuestionsMark from "./OpenQuestionsMark";
 import PriorityBars from "./PriorityBars";
 import StatusMark from "./StatusMark";
 import StoredDate from "./StoredDate";
-import { NO_MATCHING_SUBTASKS, ParentTaskLink, SubtaskMarker, SubtaskRails } from "./SubtaskControls";
+import { ParentTaskLink, SubtaskMarker, SubtaskRails } from "./SubtaskControls";
 import TaskBranch from "./TaskBranch";
 import TaskLastChange from "./TaskLastChange";
 import TaskLink, { isTaskOpeningClick } from "./TaskLink";
 import TaskTags from "./TaskTags";
 
 interface TaskListProps {
+	sort: TaskViewSort;
 	/** The tasks to show, already narrowed by the filters of the page. */
 	tasks: Task[];
+	/** The tab of the page the tasks come from; it decides what an empty list says. */
+	recordState: TaskRecordState;
 	/** Which tasks are subtasks of which, among every task and among the tasks the filters keep. */
 	nesting: TaskNesting;
 	statuses: string[];
 	priorities?: string[];
-	projects?: string[];
 	/**
 	 * Whether the group of the final status is open until the person opens or closes it. The page asks for it while
 	 * the Status filter selects the final status; otherwise that group starts closed.
@@ -51,17 +55,29 @@ interface TaskListProps {
 }
 
 /**
+ * What an empty list says on each tab. Completed and Archived hold only tasks moved off the board, so an empty one
+ * says what is missing there instead of calling the project empty. The Completed text names the cleanup that moves
+ * finished tasks there through {cleanup}, filled in with the label of the cleanup button.
+ */
+const EMPTY_LIST_TEXT: Record<TaskRecordState, TranslationKey> = {
+	active: "tasks.noTasksYet",
+	completed: "tasks.noCompletedTasks",
+	archived: "tasks.noArchivedTasks",
+};
+
+/**
  * The List layout of the Tasks page: one group per status and one row per task. Groups and their order come from
  * the shared task list functions, so the list matches `backlog task list --plain`: configured statuses in workflow
- * order, then any other status, and inside a group ordinal, then priority, then ID. A subtask whose parent is in the
- * same group is listed under that parent, which opens it in place; findTopLevelTasks decides which tasks those are.
+ * order, then any other status. Each group uses the chosen order (by default ordinal, priority, then ID).
+ * A subtask with a parent in the same group stays under that parent. See findTopLevelTasks.
  */
 export default function TaskList({
 	tasks,
+	sort,
+	recordState,
 	nesting,
 	statuses,
 	priorities,
-	projects,
 	finalGroupOpenByDefault,
 	isLoading,
 	dateFormat,
@@ -71,11 +87,12 @@ export default function TaskList({
 }: TaskListProps) {
 	// Only the groups a person opened or closed are recorded; every other group follows its default.
 	const [openByStatus, setOpenByStatus] = useState<Record<string, boolean>>({});
+	const { t } = useI18n();
 	const subtaskLevels = useSubtaskLevels();
 
 	if (isLoading) {
 		return (
-			<div role="status" aria-label="Loading tasks" className="space-y-3 panel-gutter py-6">
+			<div role="status" aria-label={t("tasks.loadingTasks")} className="space-y-3 panel-gutter py-6">
 				{[0, 1, 2].map((row) => (
 					<div key={row} className="h-4 animate-pulse rounded bg-surface-2 motion-reduce:animate-none" />
 				))}
@@ -83,13 +100,17 @@ export default function TaskList({
 		);
 	}
 
-	// The page says when its filters match nothing, so an empty list here means the project has no tasks.
-	const groups = sectionTasks(sortTasks(tasks, undefined, priorities), undefined, statuses).map((group) => ({
+	// The page says when its filters match nothing, so an empty list here means the open tab has no tasks.
+	const groups = sectionTasks(sortTasks(tasks, sort, priorities), sort, statuses).map((group) => ({
 		...group,
 		topLevelTasks: findTopLevelTasks(group.tasks, nesting.visible),
 	}));
 	if (groups.length === 0) {
-		return <p className="panel-gutter py-10 text-center text-sm text-ink-2">No tasks yet</p>;
+		return (
+			<p className="panel-gutter py-10 text-center text-sm text-ink-2">
+				{t(EMPTY_LIST_TEXT[recordState], { cleanup: t("cleanup.buttonLabel") })}
+			</p>
+		);
 	}
 
 	const finalStatus = getTerminalStatus(statuses);
@@ -107,7 +128,7 @@ export default function TaskList({
 				const isOpen = openByStatus[name] ?? (!isFinal || finalGroupOpenByDefault);
 				const listId = `task-group-${index}`;
 				return (
-					<div key={name} className="border-t border-line-soft first:border-t-0">
+					<div key={name} data-motion-group={name} className="border-t border-line-soft first:border-t-0">
 						<div className="flex h-[34px] items-center gap-2 bg-surface-2 panel-gutter">
 							<h3 className="flex min-w-0 flex-1 self-stretch">
 								<button
@@ -142,7 +163,6 @@ export default function TaskList({
 										levels={subtaskLevels}
 										statuses={statuses}
 										priorities={priorities}
-										projects={projects}
 										idWidth={idWidth}
 										dateFormat={dateFormat}
 										showNewestOpenQuestion={showNewestOpenQuestion}
@@ -168,7 +188,6 @@ interface TaskRowProps {
 	levels: SubtaskLevels;
 	statuses: string[];
 	priorities?: string[];
-	projects?: string[];
 	idWidth: string;
 	dateFormat?: string;
 	showNewestOpenQuestion: boolean;
@@ -218,7 +237,6 @@ function TaskRow(props: TaskRowProps) {
 		levels,
 		statuses,
 		priorities,
-		projects,
 		idWidth,
 		dateFormat,
 		showNewestOpenQuestion,
@@ -228,7 +246,9 @@ function TaskRow(props: TaskRowProps) {
 	const { progress, isOpen } = readSubtaskLevel(task, path, nesting, levels, statuses);
 	const isTopLevel = depth === 0;
 	const layout = isTopLevel ? ROW_LAYOUTS.topLevel : ROW_LAYOUTS.subtask;
+	const { t } = useI18n();
 	const visibleSubtasks = nesting.visible.subtasksOf(task);
+	const openLabel = task.title ? t("common.openItem", { id: task.id, title: task.title }) : t("common.openId", { id: task.id });
 
 	// The title with the open-questions mark and the subtask marker after it, and in the Needs feedback view the
 	// question line under it. A subtask at the top of its group is listed apart from its parent, so its title starts
@@ -242,7 +262,7 @@ function TaskRow(props: TaskRowProps) {
 						<ParentTaskLink task={task} parent={nesting.all.parentOf(task)} />
 					</span>
 				)}
-				<TaskLink task={task} title={task.title} aria-label={taskLinkLabel(task)} className={TASK_ROW_TITLE_LINK}>
+				<TaskLink task={task} title={task.title} aria-label={openLabel} className={TASK_ROW_TITLE_LINK}>
 					{task.title}
 				</TaskLink>
 				<OpenQuestionsMark task={task} />
@@ -260,7 +280,8 @@ function TaskRow(props: TaskRowProps) {
 	);
 
 	return (
-		<li>
+		// A subtask below its parent does not move when its status changes, so only the top level can travel.
+		<li data-motion-task={isTopLevel ? taskMotionKey(task.id) : undefined}>
 			{/* The title link is the keyboard and screen reader path to the task, and the way to open it in a new tab; a
 			    plain click anywhere else on the row is a shortcut for the mouse. The click is on the row, not the li, so a
 			    click on a subtask row below cannot reach it. */}
@@ -301,7 +322,7 @@ function TaskRow(props: TaskRowProps) {
 						</div>
 					</>
 				)}
-				<TaskRowDetails task={task} projects={projects} dateFormat={dateFormat} placement={layout.details} />
+				<TaskRowDetails task={task} dateFormat={dateFormat} placement={layout.details} />
 			</div>
 			{isOpen &&
 				(visibleSubtasks.length > 0 ? (
@@ -320,7 +341,7 @@ function TaskRow(props: TaskRowProps) {
 						<span className={RAILS_CELL}>
 							<SubtaskRails count={depth + 1} />
 						</span>
-						<p className="text-xs leading-5 text-ink-3">{NO_MATCHING_SUBTASKS}</p>
+						<p className="text-xs leading-5 text-ink-3">{t("tasks.noMatchingSubtasks")}</p>
 					</div>
 				))}
 		</li>
@@ -332,6 +353,7 @@ function TaskRow(props: TaskRowProps) {
  * cut on one line, then how many more are open, which stays in view.
  */
 function NewestOpenQuestion({ task }: { task: Task }) {
+	const { t } = useI18n();
 	const open = newestOpenQuestion(task);
 	if (!open) return null;
 	const { question, more } = open;
@@ -344,7 +366,7 @@ function NewestOpenQuestion({ task }: { task: Task }) {
 				<>
 					{/* The gap spaces the two parts on screen; the space keeps them apart in the text a screen reader reads. */}
 					{" "}
-					<span className="shrink-0 text-ink-3">and {more} more</span>
+					<span className="shrink-0 text-ink-3">{t("overview.andMore", { count: more })}</span>
 				</>
 			)}
 		</p>
@@ -357,10 +379,10 @@ function NewestOpenQuestion({ task }: { task: Task }) {
  */
 function TaskRowDetails({
 	task,
-	projects,
 	dateFormat,
 	placement,
-}: Pick<TaskRowProps, "task" | "projects" | "dateFormat"> & { placement: string }) {
+}: Pick<TaskRowProps, "task" | "dateFormat"> & { placement: string }) {
+	const { t } = useI18n();
 	const [firstAssignee, ...otherAssignees] = task.assignee;
 	return (
 		<div className={`flex flex-wrap items-center gap-x-3 gap-y-1 @5xl:min-h-5 @5xl:flex-nowrap @5xl:justify-end ${placement}`}>
@@ -368,10 +390,10 @@ function TaskRowDetails({
 				{task.branch && <TaskBranch branch={task.branch} />}
 				{task.dueDate && (
 					<span className="whitespace-nowrap text-xs text-ink-2">
-						Due <StoredDate value={task.dueDate} dateFormat={dateFormat} />
+						{t("common.due")} <StoredDate value={task.dueDate} dateFormat={dateFormat} />
 					</span>
 				)}
-				<TaskTags task={task} projects={projects} />
+				<TaskTags task={task} />
 			</div>
 			<span className="flex items-center empty:hidden @5xl:w-16 @5xl:empty:block">
 				<AcceptanceCriteriaProgress task={task} density="list" />

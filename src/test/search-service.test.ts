@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { ContentStore } from "../core/content-store.ts";
-import { SearchService } from "../core/search-service.ts";
+import { SearchIndex, SearchService } from "../core/search-service.ts";
 import { FileSystem } from "../file-system/operations.ts";
 import type {
 	Decision,
@@ -30,7 +30,8 @@ describe("SearchService", () => {
 		updatedDate: "2025-09-19 09:10",
 		labels: ["search"],
 		dependencies: [],
-		rawContent: "## Description\nImplements Fuse based service",
+		rawContent:
+			"## Description\n\n<!-- SECTION:DESCRIPTION:BEGIN -->\nImplements Fuse based service\n<!-- SECTION:DESCRIPTION:END -->",
 		priority: "high",
 		modifiedFiles: ["src/core/search-service.ts", "src/utils/task-search.ts"],
 	};
@@ -38,7 +39,7 @@ describe("SearchService", () => {
 	const baseDoc: Document = {
 		id: "doc-1",
 		title: "Search Architecture",
-		type: "guide",
+		labels: ["guide"],
 		createdDate: "2025-09-19",
 		rawContent: "# Search Architecture\nCentralized description",
 	};
@@ -87,6 +88,33 @@ describe("SearchService", () => {
 		expect(docResult?.document.id).toBe("doc-1");
 		const decisionResult = results.find(isDecisionResult);
 		expect(decisionResult?.decision.id).toBe("decision-1");
+	});
+
+	it("reads the bodies of records only when there is a text to search for", () => {
+		let bodyReads = 0;
+		const withBody = <T extends object>(record: T, body: string): T => ({
+			...record,
+			get rawContent() {
+				bodyReads++;
+				return body;
+			},
+		});
+		const index = new SearchIndex({
+			tasks: [
+				withBody(
+					{ ...baseTask, bodyDeferred: true },
+					"## Description\n\n<!-- SECTION:DESCRIPTION:BEGIN -->\nZanzibar\n<!-- SECTION:DESCRIPTION:END -->",
+				),
+			],
+			documents: [withBody(baseDoc, "Zanzibar")],
+			decisions: [withBody(baseDecision, "Zanzibar")],
+		});
+
+		expect(index.search().map((result) => result.type)).toEqual(["task", "document", "decision"]);
+		expect(bodyReads).toBe(0);
+
+		const matches = index.search({ query: "zanzibar" });
+		expect(matches.map((result) => result.type).sort()).toEqual(["decision", "document", "task"]);
 	});
 
 	it("applies status and priority filters without running a text query", async () => {
@@ -267,7 +295,8 @@ describe("SearchService", () => {
 		await filesystem.saveTask({
 			...baseTask,
 			filePath,
-			rawContent: "## Description\nReindexed to new term",
+			rawContent:
+				"## Description\n\n<!-- SECTION:DESCRIPTION:BEGIN -->\nReindexed to new term\n<!-- SECTION:DESCRIPTION:END -->",
 			title: "Centralized service updated",
 		});
 

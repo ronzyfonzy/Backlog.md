@@ -1,5 +1,6 @@
 import type { Task } from "../types/index.ts";
 import { canonicalTaskId } from "./task-id.ts";
+import type { UnreadableTaskFile } from "./task-path.ts";
 
 export type DuplicateGroup = {
 	id: string;
@@ -83,10 +84,11 @@ export function detectDuplicateTaskIds(tasks: Task[]): DuplicateGroup[] {
 }
 
 /**
- * The one duplicate-ID warning shown by the CLI and MCP. Its second and third lines describe what the CLI does
- * while duplicates exist, so update them whenever that behavior changes.
+ * The one duplicate-ID warning shown by the CLI. Its second and third lines describe what the CLI does
+ * while duplicates exist, so update them whenever that behavior changes. The last line suggests `doctorCommand`,
+ * which must run where the warning is printed: a workspace root passes `backlog --project <project> doctor`.
  */
-export function formatDuplicateTaskIdWarning(groups: DuplicateGroup[]): string {
+export function formatDuplicateTaskIdWarning(groups: DuplicateGroup[], doctorCommand = "backlog doctor"): string {
 	const duplicateCount = groups.reduce((total, group) => total + group.tasks.length, 0);
 	const lines = [
 		`WARNING: ${groups.length} duplicate task ID ${groups.length === 1 ? "group affects" : "groups affect"} ${duplicateCount} files.`,
@@ -99,11 +101,32 @@ export function formatDuplicateTaskIdWarning(groups: DuplicateGroup[]): string {
 			lines.push(`    - ${task.filePath ?? task.title}`);
 		}
 	}
-	lines.push("Run 'backlog doctor' to preview a safe, human-readable repair.");
+	lines.push(`Run '${doctorCommand}' to preview a safe, human-readable repair.`);
 	return lines.join("\n");
+}
+
+/**
+ * The warning that `task list` and `search` print. It also names completed and archived files, so it speaks about lists
+ * in general and not about the printed one. `doctorCommand` works as in the duplicate-ID warning.
+ */
+export function formatUnreadableTaskFilesWarning(
+	files: UnreadableTaskFile[],
+	doctorCommand = "backlog doctor",
+): string {
+	const count = `${files.length} task ${files.length === 1 ? "file" : "files"}`;
+	return [
+		`WARNING: Lists and searches leave out ${count} that cannot be read:`,
+		...files.map((file) => `  - ${file.path}`),
+		`Run '${doctorCommand}' to see what to repair.`,
+	].join("\n");
 }
 
 export function formatDuplicateTaskIdSummary(groups: DuplicateGroup[]): string {
 	const ids = groups.map((group) => group.id).join(", ");
 	return `Duplicate task IDs detected: ${ids}. Run 'backlog doctor' to preview a safe repair.`;
+}
+
+export function formatBranchTaskIdWarning(ids: ReadonlySet<string> | undefined): string | undefined {
+	if (!ids?.size) return undefined;
+	return `Conflicting task IDs across branches: ${[...ids].join(", ")}. Run 'backlog doctor' to see the files.`;
 }
